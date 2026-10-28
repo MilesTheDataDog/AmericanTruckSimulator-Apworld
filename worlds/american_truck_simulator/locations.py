@@ -7,7 +7,7 @@ from .items import ATS_BASE_ID
 
 # ── Location ID offsets ────────────────────────────────────────────────────────
 # Cargo deliveries:       ATS_BASE_ID + 10000   (slots 10000–10209)
-# City first arrivals:    ATS_BASE_ID + 11000   (slots 11000–11272)
+# City first arrivals:    ATS_BASE_ID + 11000   (slots 11000–11295)
 # Level milestones:       ATS_BASE_ID + 12000   (slots 12000–12009)
 # State first visit:      ATS_BASE_ID + 15000   (slots 15000–15049)
 # Goal location:          ATS_BASE_ID + 19999
@@ -40,7 +40,9 @@ _state_id_to_name: Dict[str, str] = {
 # Keyed by ATS internal city token (the canonical game ID, may be truncated).
 # IMPORTANT: Never renumber existing entries — doing so invalidates every
 # generated seed that used this apworld version.  To add new cities, append
-# new tokens at the END of this dict with the next sequential offset (273+).
+# new tokens at the END of this dict with the next sequential offset (296+).
+# To FIX a wrong token, rename its key in place and keep its offset, so the
+# location ID (and every seed that uses it) stays the same.
 # The initial 0-272 assignment is alphabetical by token.
 _CITY_TOKEN_OFFSET: Dict[str, int] = {
     "aberdeen_wa": 0,
@@ -48,7 +50,7 @@ _CITY_TOKEN_OFFSET: Dict[str, int] = {
     "alamogordo": 2,
     "alamosa": 3,
     "albuquerque": 4,
-    "alexandria_la": 5,
+    "alexandria": 5,  # was "alexandria_la" (invalid token, fixed 1.6.0)
     "alliance": 6,
     "amarillo": 7,
     "ardmore": 8,
@@ -67,11 +69,11 @@ _CITY_TOKEN_OFFSET: Dict[str, int] = {
     "bozeman": 21,
     "brownsville": 22,
     "burlington": 23,
-    "burlington_ia": 24,
+    "burlingto_ia": 24,  # was "burlington_ia" (invalid token, fixed 1.6.0)
     "burns": 25,
     "butte": 26,
     "camp_verde": 27,
-    "cape_girardeau": 28,
+    "cape_girarde": 28,  # was "cape_girardeau" (invalid token, fixed 1.6.0)
     "carlsbad": 29,
     "carlsbad_nm": 30,
     "carson_city": 31,
@@ -87,12 +89,12 @@ _CITY_TOKEN_OFFSET: Dict[str, int] = {
     "coeur_dalene": 41,
     "colby": 42,
     "colorado_spr": 43,
-    "columbia_mo": 44,
+    "columbia": 44,  # was "columbia_mo" (invalid token, fixed 1.6.0)
     "columbus": 45,
     "colville": 46,
     "coos_bay": 47,
     "corpus_chris": 48,
-    "council_bluffs": 49,
+    "council_bluf": 49,  # was "council_bluffs" (invalid token, fixed 1.6.0)
     "dalhart": 50,
     "dallas": 51,
     "davenport": 52,
@@ -157,21 +159,21 @@ _CITY_TOKEN_OFFSET: Dict[str, int] = {
     "iowa_city": 111,
     "jackpot": 112,
     "jackson": 113,
-    "jefferson_city": 114,
+    "jefferson_ci": 114,  # was "jefferson_city" (invalid token, fixed 1.6.0)
     "jonesboro": 115,
     "joplin": 116,
     "junction": 117,
     "junction_cty": 118,
     "kalispell": 119,
     "kansas_ci_ks": 120,
-    "kansas_city_mo": 121,
+    "kansas_ci_mo": 121,  # was "kansas_city_mo" (invalid token, fixed 1.6.0)
     "kayenta": 122,
     "kennewick": 123,
     "ketchum": 124,
     "kingman": 125,
     "kirksville": 126,
     "klamath_f": 127,
-    "lafayette_la": 128,
+    "lafayette": 128,  # was "lafayette_la" (invalid token, fixed 1.6.0)
     "lake_charles": 129,
     "lake_havasu": 130,
     "lakeview": 131,
@@ -193,7 +195,7 @@ _CITY_TOKEN_OFFSET: Dict[str, int] = {
     "lubbock": 147,
     "lufkin": 148,
     "marysville": 149,
-    "maryville_mo": 150,
+    "maryville": 150,  # was "maryville_mo" (invalid token, fixed 1.6.0)
     "mason_city": 151,
     "mcalester": 152,
     "mcallen": 153,
@@ -204,7 +206,7 @@ _CITY_TOKEN_OFFSET: Dict[str, int] = {
     "moab": 158,
     "modesto": 159,
     "mojave": 160,
-    "monroe_la": 161,
+    "monroe": 161,  # was "monroe_la" (invalid token, fixed 1.6.0)
     "montrose": 162,
     "nampa": 163,
     "natchitoches": 164,
@@ -236,7 +238,7 @@ _CITY_TOKEN_OFFSET: Dict[str, int] = {
     "pocatello": 190,
     "poplar_bluff": 191,
     "port_angeles": 192,
-    "port_fourchon": 193,
+    "port_fourcho": 193,  # was "port_fourchon" (invalid token, fixed 1.6.0)
     "portland": 194,
     "price": 195,
     "primm": 196,
@@ -280,7 +282,7 @@ _CITY_TOKEN_OFFSET: Dict[str, int] = {
     "socorro": 234,
     "spokane": 235,
     "springdale": 236,
-    "springfield_mo": 237,
+    "springfield": 237,  # was "springfield_mo" (invalid token, fixed 1.6.0)
     "st_george": 238,
     "st_joseph": 239,
     "st_louis": 240,
@@ -316,7 +318,32 @@ _CITY_TOKEN_OFFSET: Dict[str, int] = {
     "woodward": 270,
     "yakima": 271,
     "yuma": 272,
-    # ── Future cities: append here with offset 273, 274, ... ──────────────────
+    # ── Illinois DLC (May 2026) ────────────────────────────────────────────────
+    "bloomington": 273,
+    "champaign": 274,
+    "chicago": 275,
+    "east_st_loui": 276,
+    "effingham": 277,
+    "marion": 278,
+    "moline": 279,
+    "peoria": 280,
+    "quincy": 281,
+    "rockford": 282,
+    "springfie_il": 283,
+    # ── South Dakota DLC (Sept 2026; Fort Pierre pending a verified token) ──────
+    "aberdeen_sd": 284,
+    "brookings": 285,
+    "buffalo": 286,
+    "mitchell": 287,
+    "mobridge": 288,
+    "pierre": 289,
+    "rapid_city": 290,
+    "sioux_falls": 291,
+    "spearfish": 292,
+    "watertown": 293,
+    "winner": 294,
+    "yankton": 295,
+    # ── Future cities: append here with offset 296, 297, ... ──────────────────
 }
 
 # ── Level milestone locations ──────────────────────────────────────────────────
@@ -335,8 +362,13 @@ for _i, _lvl in enumerate(_MILESTONE_LEVELS):
 # All cargo types land in "Menu" (always reachable) regardless of required_dlc.
 # ATS job markets can offer any cargo type even without owning the DLC state
 # where it was introduced, so filtering by DLC would silently block valid checks.
+# Entries marked "disabled" still consume their index (IDs are positional) but
+# are never created: their cargo id does not exist in the game, so the check
+# could never be sent and would strand whatever item was placed there.
 CARGO_DELIVERY_LOCATIONS: Dict[str, ATSLocationData] = {}
 for _i, _cargo in enumerate(_cargo_data["cargo_types"]):
+    if _cargo.get("disabled"):
+        continue
     CARGO_DELIVERY_LOCATIONS[f"Delivered - {_cargo['name']}"] = ATSLocationData(
         code=ATS_BASE_ID + 10000 + _i,
         region="Menu",
@@ -404,7 +436,9 @@ _STATE_TOKEN_OFFSET: Dict[str, int] = {
     "louisiana":  16,
     "california": 17,
     "nevada":     18,
-    # ── Future states: append here with offset 19, 20, ... ───────────────────
+    "illinois":   19,
+    "south_dakota": 20,
+    # ── Future states: append here with offset 21, 22, ... ───────────────────
 }
 
 # No state is excluded from first-visit checks any more; every state in the

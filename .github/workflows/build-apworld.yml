@@ -7,6 +7,7 @@ on:
       - claude/ats-mod-files-Hkx9F
     paths:
       - worlds/american_truck_simulator/**
+      - tools/build_apworld.py
       - .github/workflows/build-apworld.yml
   workflow_dispatch:
 
@@ -39,52 +40,9 @@ jobs:
           echo "deed: zero matches ✓"
 
       - name: Build .apworld
-        run: |
-          python - <<'EOF'
-          import zipfile, sys
-          from pathlib import Path
-
-          src_dir = Path("worlds/american_truck_simulator")
-          out_path = Path("american_truck_simulator.apworld")
-
-          exclude_dirs  = {"__pycache__", "__MACOSX"}
-          exclude_files = {".DS_Store"}
-          exclude_exts  = {".pyc"}
-
-          with zipfile.ZipFile(out_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-              for fpath in sorted(src_dir.rglob("*")):
-                  if fpath.is_dir():
-                      continue
-                  if any(part in exclude_dirs for part in fpath.parts):
-                      continue
-                  if fpath.name in exclude_files or fpath.suffix in exclude_exts:
-                      continue
-                  arcname = fpath.relative_to(src_dir.parent).as_posix()
-                  zf.write(fpath, arcname)
-
-          print(f"Built {out_path}  ({out_path.stat().st_size:,} bytes)")
-          with zipfile.ZipFile(out_path) as zf:
-              names = zf.namelist()
-          print("Archive contents:")
-          for n in sorted(names):
-              print(f"  {n}")
-
-          # Validate every entry
-          errors = []
-          for n in names:
-              if not n.startswith("american_truck_simulator/"):
-                  errors.append(f"BAD prefix: {n}")
-              if "__pycache__" in n or n.endswith(".pyc"):
-                  errors.append(f"BAD compiled: {n}")
-              if "deed" in n.lower():
-                  errors.append(f"BAD deed ref: {n}")
-          if errors:
-              print("VALIDATION ERRORS:")
-              for e in errors:
-                  print(f"  {e}")
-              sys.exit(1)
-          print("Archive validation passed ✓")
-          EOF
+        # Shared with local builds; also injects the container manifest keys
+        # (version / compatible_version) Archipelago 0.6.4+ requires.
+        run: python tools/build_apworld.py american_truck_simulator.apworld
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4

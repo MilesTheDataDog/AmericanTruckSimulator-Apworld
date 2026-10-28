@@ -1,17 +1,21 @@
 {
   "_notes": [
-    "City IDs match ATS internal game tokens exactly (verified against def.scs/dlc_*.scs extraction).",
-    "ATS truncates many tokens to 12 chars: colorado_spr, corpus_chris, fort_stockto, g_canyon_vlg,",
-    "  grand_juncti, huntsville, junction_cty, kansas_ci_ks, klamath_f, lake_havasu, oklahoma_cit,",
-    "  san_francisc, steamboat_sp, thompson_f, wichita_fall — these are the canonical game IDs.",
-    "Texarkana: TX side = 'texarkana', AR side = 'texarkana_ar'.",
-    "Kansas City: KS side = 'kansas_ci_ks'; MO side = 'kansas_city_mo' (unverified, MO DLC).",
-    "Longview: TX = 'longview_tx', WA = 'longview'.",
-    "Burlington: CO = 'burlington'; IA = 'burlington_ia' (unverified, IA DLC).",
-    "Salina: UT = 'salina', KS = 'salina_ks'.",
-    "Sidney: MT = 'sidney', NE = 'sidney_ne'.",
-    "Carlsbad: CA = 'carlsbad', NM = 'carlsbad_nm'.",
-    "Missouri/Iowa/Louisiana entries not yet verified (DLCs not extracted)."
+    "City IDs match ATS internal game tokens exactly. ATS tokens are at most 12 characters;",
+    "  anything longer can never match the game and is a dead check.",
+    "Verification sources (ATS 1.61):",
+    "  - Base game + AZ/NM/OR/WA/UT/ID/CO/WY/MT/TX/OK/KS/NE/AR: extracted from a live 1.60 install",
+    "    with extract_ats_data.py.",
+    "  - MO/IA/LA/IL/SD: tokens printed in a real game.log ('Unable to find city.X' for map-border",
+    "    cities) plus truckermudgeon's extra-labels.geojson (generated from the game files), which",
+    "    agrees with every token from the extract and the log. Port Fourchon = 'port_fourcho' via",
+    "    ETS2LA data (also the standard 12-char truncation).",
+    "  - South Dakota's Fort Pierre is NOT included: its token is not published anywhere yet.",
+    "    Add it (append a new offset in locations._CITY_TOKEN_OFFSET) once extracted.",
+    "Duplicate city names are disambiguated by token: Texarkana TX 'texarkana' / AR 'texarkana_ar';",
+    "  Kansas City KS 'kansas_ci_ks' / MO 'kansas_ci_mo'; Longview TX 'longview_tx' / WA 'longview';",
+    "  Burlington CO 'burlington' / IA 'burlingto_ia'; Salina UT 'salina' / KS 'salina_ks';",
+    "  Sidney MT 'sidney' / NE 'sidney_ne'; Carlsbad CA 'carlsbad' / NM 'carlsbad_nm';",
+    "  Springfield MO 'springfield' / IL 'springfie_il'; Aberdeen WA 'aberdeen_wa' / SD 'aberdeen_sd'."
   ],
   "states": [
     {
@@ -1118,15 +1122,15 @@
       "always_accessible": false,
       "cities": [
         {
-          "id": "cape_girardeau",
+          "id": "cape_girarde",
           "name": "Cape Girardeau"
         },
         {
-          "id": "columbia_mo",
+          "id": "columbia",
           "name": "Columbia"
         },
         {
-          "id": "jefferson_city",
+          "id": "jefferson_ci",
           "name": "Jefferson City"
         },
         {
@@ -1134,7 +1138,7 @@
           "name": "Joplin"
         },
         {
-          "id": "kansas_city_mo",
+          "id": "kansas_ci_mo",
           "name": "Kansas City"
         },
         {
@@ -1142,7 +1146,7 @@
           "name": "Kirksville"
         },
         {
-          "id": "maryville_mo",
+          "id": "maryville",
           "name": "Maryville"
         },
         {
@@ -1154,7 +1158,7 @@
           "name": "Rolla"
         },
         {
-          "id": "springfield_mo",
+          "id": "springfield",
           "name": "Springfield"
         },
         {
@@ -1175,7 +1179,7 @@
       "always_accessible": false,
       "cities": [
         {
-          "id": "burlington_ia",
+          "id": "burlingto_ia",
           "name": "Burlington"
         },
         {
@@ -1183,7 +1187,7 @@
           "name": "Cedar Rapids"
         },
         {
-          "id": "council_bluffs",
+          "id": "council_bluf",
           "name": "Council Bluffs"
         },
         {
@@ -1232,7 +1236,7 @@
       "always_accessible": false,
       "cities": [
         {
-          "id": "alexandria_la",
+          "id": "alexandria",
           "name": "Alexandria"
         },
         {
@@ -1248,7 +1252,7 @@
           "name": "Houma"
         },
         {
-          "id": "lafayette_la",
+          "id": "lafayette",
           "name": "Lafayette"
         },
         {
@@ -1256,7 +1260,7 @@
           "name": "Lake Charles"
         },
         {
-          "id": "monroe_la",
+          "id": "monroe",
           "name": "Monroe"
         },
         {
@@ -1268,12 +1272,122 @@
           "name": "New Orleans"
         },
         {
-          "id": "port_fourchon",
+          "id": "port_fourcho",
           "name": "Port Fourchon"
         },
         {
           "id": "shreveport",
           "name": "Shreveport"
+        }
+      ]
+    },
+    {
+      "name": "Illinois",
+      "id": "illinois",
+      "dlc": "illinois",
+      "paid_dlc": true,
+      "always_accessible": false,
+      "cities": [
+        {
+          "id": "bloomington",
+          "name": "Bloomington"
+        },
+        {
+          "id": "champaign",
+          "name": "Champaign"
+        },
+        {
+          "id": "chicago",
+          "name": "Chicago"
+        },
+        {
+          "id": "east_st_loui",
+          "name": "East St. Louis"
+        },
+        {
+          "id": "effingham",
+          "name": "Effingham"
+        },
+        {
+          "id": "marion",
+          "name": "Marion"
+        },
+        {
+          "id": "moline",
+          "name": "Moline"
+        },
+        {
+          "id": "peoria",
+          "name": "Peoria"
+        },
+        {
+          "id": "quincy",
+          "name": "Quincy"
+        },
+        {
+          "id": "rockford",
+          "name": "Rockford"
+        },
+        {
+          "id": "springfie_il",
+          "name": "Springfield"
+        }
+      ]
+    },
+    {
+      "name": "South Dakota",
+      "id": "south_dakota",
+      "dlc": "south_dakota",
+      "paid_dlc": true,
+      "always_accessible": false,
+      "cities": [
+        {
+          "id": "aberdeen_sd",
+          "name": "Aberdeen"
+        },
+        {
+          "id": "brookings",
+          "name": "Brookings"
+        },
+        {
+          "id": "buffalo",
+          "name": "Buffalo"
+        },
+        {
+          "id": "mitchell",
+          "name": "Mitchell"
+        },
+        {
+          "id": "mobridge",
+          "name": "Mobridge"
+        },
+        {
+          "id": "pierre",
+          "name": "Pierre"
+        },
+        {
+          "id": "rapid_city",
+          "name": "Rapid City"
+        },
+        {
+          "id": "sioux_falls",
+          "name": "Sioux Falls"
+        },
+        {
+          "id": "spearfish",
+          "name": "Spearfish"
+        },
+        {
+          "id": "watertown",
+          "name": "Watertown"
+        },
+        {
+          "id": "winner",
+          "name": "Winner"
+        },
+        {
+          "id": "yankton",
+          "name": "Yankton"
         }
       ]
     }

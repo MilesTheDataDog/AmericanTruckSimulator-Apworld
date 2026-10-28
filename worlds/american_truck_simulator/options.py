@@ -81,6 +81,8 @@ class EnabledDLC(OptionSet):
         "Missouri",
         "Iowa",
         "Louisiana",
+        "Illinois",
+        "South Dakota",
     }
     default = {"Arizona"}
 

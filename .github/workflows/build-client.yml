@@ -26,7 +26,9 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: ArchipelagoMW/Archipelago
-          ref: main
+          # Pinned to a release tag (not main) so the bundled client is built
+          # against a known, tested Archipelago version.  Bump deliberately.
+          ref: 0.6.8
           path: archipelago
 
       - name: Set up Python 3.11

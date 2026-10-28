@@ -4,7 +4,8 @@
     "Excluded: Heavy Cargo Pack, Special Transport, Farm Machinery, JCB Equipment Pack, Volvo Construction Equipment, Forest Machinery, Bobcat Cargo Pack, KRONE Agriculture Equipment",
     "IMPORTANT: Cargo IDs are positional (index → location code). New cargoes MUST be appended at the END of the array. Never reorder or delete entries.",
     "required_dlc null = base game or free version patch; state_id = only active when that DLC state is enabled",
-    "trailer_types use snake_case normalized names matching ATS trailer categories"
+    "trailer_types use snake_case normalized names matching ATS trailer categories",
+    "\"disabled\": true = kept in place (so later cargo IDs do not shift) but never generated as a check; used for IDs the game does not have. Re-enable only after confirming the id in a fresh extract."
   ],
   "cargo_types": [
     {
@@ -884,7 +885,9 @@
         "truck_transporter"
       ],
       "dlc_introduced": "1.46",
-      "required_dlc": null
+      "required_dlc": null,
+      "disabled": true,
+      "disabled_reason": "Cargo id not present in the ATS cargo extract; delivery can never match"
     },
     {
       "id": "cars_pickup",
@@ -1221,7 +1224,9 @@
         "truck_transporter"
       ],
       "dlc_introduced": "1.38",
-      "required_dlc": null
+      "required_dlc": null,
+      "disabled": true,
+      "disabled_reason": "Cargo id not present in the ATS cargo extract; delivery can never match"
     },
     {
       "id": "digger1000",
@@ -1354,7 +1359,9 @@
         "truck_transporter"
       ],
       "dlc_introduced": "Washington",
-      "required_dlc": "washington"
+      "required_dlc": "washington",
+      "disabled": true,
+      "disabled_reason": "Cargo id not present in the ATS cargo extract; delivery can never match"
     },
     {
       "id": "aromatics",
@@ -2064,7 +2071,9 @@
         "drop_deck"
       ],
       "dlc_introduced": "1.0",
-      "required_dlc": null
+      "required_dlc": null,
+      "disabled": true,
+      "disabled_reason": "Not in the base-game cargo extract (Heavy Cargo Pack cargo); revisit with the paid-pack toggles"
     },
     {
       "id": "chem_granule",

@@ -340,30 +340,13 @@ def find_ats_install() -> Optional[Path]:
 # State .scs files — each state's city data lives in its own archive
 # ---------------------------------------------------------------------------
 
-# Cargo and base-game cities (CA) live in def.scs.
-# Each state DLC bundles its own city_data SII files.
-# Newer DLCs (MO/IA/LA) are included but silently skipped if absent.
-STATE_SCS_FILES = [
-    "def.scs",          # California (base game)
-    "dlc_nevada.scs",   # Nevada
-    "dlc_arizona.scs",  # Arizona
-    "dlc_nm.scs",       # New Mexico
-    "dlc_or.scs",       # Oregon
-    "dlc_wa.scs",       # Washington
-    "dlc_ut.scs",       # Utah
-    "dlc_id.scs",       # Idaho
-    "dlc_co.scs",       # Colorado
-    "dlc_wy.scs",       # Wyoming
-    "dlc_mt.scs",       # Montana
-    "dlc_tx.scs",       # Texas
-    "dlc_ok.scs",       # Oklahoma
-    "dlc_ks.scs",       # Kansas
-    "dlc_ne.scs",       # Nebraska
-    "dlc_ar.scs",       # Arkansas
-    "dlc_mo.scs",       # Missouri  (may not exist yet)
-    "dlc_ia.scs",       # Iowa      (may not exist yet)
-    "dlc_la.scs",       # Louisiana (may not exist yet)
-]
+# Cargo and base-game cities (CA) live in def.scs; each map DLC bundles its own
+# city_data SII files in a dlc_*.scs archive.  Archive names are not
+# predictable for new states (Illinois, South Dakota, ...), so the city scan
+# reads def.scs and then EVERY dlc_*.scs present — archives without city_data
+# (equipment packs, truck DLC) simply contribute nothing.
+def _city_archives(ats_dir: Path) -> List[Path]:
+    return [ats_dir / "def.scs"] + sorted(ats_dir.glob("dlc_*.scs"))
 
 
 # ---------------------------------------------------------------------------
@@ -463,8 +446,8 @@ def main():
     seen = set()
     no_pos: List[str] = []
 
-    for scs_name in STATE_SCS_FILES:
-        scs_path = ats_dir / scs_name
+    for scs_path in _city_archives(ats_dir):
+        scs_name = scs_path.name
         if not scs_path.exists():
             continue
         print(f"Scanning {scs_name} ...")

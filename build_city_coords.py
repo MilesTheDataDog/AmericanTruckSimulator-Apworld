@@ -82,7 +82,7 @@ LARGE_RADIUS: dict[str, int] = {
     "las_vegas":      2500,
     "salt_lake":      2500,
     "kansas_ci_ks":   2500,
-    "kansas_city_mo": 2500,
+    "kansas_ci_mo": 2500,
     "oklahoma_cit":   2500,
     "el_paso":        2500,
     "tulsa":          2500,

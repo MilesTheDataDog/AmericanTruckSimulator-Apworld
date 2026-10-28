@@ -53,6 +53,8 @@ _DLC_KEY_MAP: Dict[str, str] = {
     "Missouri":     "missouri",
     "Iowa":         "iowa",
     "Louisiana":    "louisiana",
+    "Illinois":     "illinois",
+    "South Dakota": "south_dakota",
 }
 
 # ── Money grant items ──────────────────────────────────────────────────────────
@@ -180,7 +182,10 @@ _STATE_UNLOCK_OFFSET: Dict[str, int] = {
     "missouri":   14,
     "iowa":       15,
     "louisiana":  16,
-    # ── Future DLC states: append here with offset 19, 20, ... ───────────────
+    # 17/18 unused (California/Nevada are base states, matching the location table).
+    "illinois":   19,
+    "south_dakota": 20,
+    # ── Future DLC states: append here with offset 21, 22, ... ───────────────
 }
 
 # state token → display name (from cities.json), for building item names.

@@ -128,7 +128,7 @@ CITY_RADIUS_OVERRIDES: Dict[str, int] = {
     "las_vegas":    900,
     "salt_lake":    900,
     "kansas_ci_ks": 900,
-    "kansas_city_mo": 900,
+    "kansas_ci_mo": 900,
     "oklahoma_cit": 900,
     "el_paso":      900,
     "tulsa":        900,
@@ -1869,6 +1869,36 @@ class ATSContext(CommonContext):
         # The base class converts them and appends to ctx.items_received;
         # game_watcher polls that list and calls _on_items_received with
         # proper NetworkItem objects.
+
+    def reset_session_state(self) -> None:
+        """Archipelago 0.6.8+ calls this on Connected when the (seed, team, slot)
+        identity changes — e.g. the player joins a different room without
+        restarting the client.  The base class clears items_received and
+        checked_locations; clear our per-seed counters with it, or the new
+        seed's first N items would be skipped (index < _applied_item_count) and
+        the old seed's grants/unlocks/goal would leak into the new one.
+        Runs before our _on_connected, which reloads the per-seed files."""
+        super().reset_session_state()
+        logger.info("[ATS] Different seed/slot than last connection — resetting session state")
+        self.goal_complete = False
+        self._total_money_granted = 0
+        self._total_money_deducted = 0
+        self._total_xp_granted = 0
+        self._applied_item_count = 0
+        self._unlocked_states = set()
+        self._held_state_checks = {}
+        self._hint_sent_cities = set()
+        self._held_arrival_labels = []
+        self._items_write_deferred = False
+        self._notifications = []
+        self._notification_counter = 0
+        self._deathlink_deducted = 0
+        self._deathlink_seed_loaded = ""
+        # Re-baseline the save on the next poll, as a fresh client launch would.
+        self._save_known_cities = set()
+        self._save_known_states = set()
+        self._save_first_city_log = False
+        self._force_save_poll = True
 
     def _effective_deducted(self) -> int:
         """Total money to subtract from grants: replayable trap fines plus the
