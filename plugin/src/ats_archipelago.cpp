@@ -69,7 +69,7 @@ using json = nlohmann::json;
 namespace fs = std::filesystem;
 
 // ── Plugin version ─────────────────────────────────────────────────────────────
-static const char* PLUGIN_VERSION = "2.23.0";
+static const char* PLUGIN_VERSION = "2.24.0";
 
 // ── Communication file paths ───────────────────────────────────────────────────
 static fs::path g_comm_dir;
@@ -1010,7 +1010,16 @@ static void resolve_addresses() {
                 SCS_LOG_TYPE_warning);
             if (imgSize > 0) {
                 uintptr_t hit = aob_scan(base, imgSize, XP_PATTERN, sizeof(XP_PATTERN));
-                if (hit) {
+                // A second match means the pattern is ambiguous in this build;
+                // breaking on the wrong one would inject XP into an unrelated
+                // write.  Leave ADDR_XP_WRITE at 0 so the value scanner, which
+                // proves an address tracks the real XP, takes over instead.
+                uintptr_t dup = hit ? aob_scan(hit + 1, imgSize - (hit + 1 - base),
+                                               XP_PATTERN, sizeof(XP_PATTERN)) : 0;
+                if (hit && dup) {
+                    log("ADDR xp      AOB ambiguous (" + hex_addr(hit) + ", " + hex_addr(dup) +
+                        ") — using the value scanner instead", SCS_LOG_TYPE_warning);
+                } else if (hit) {
                     ADDR_XP_WRITE = hit;
                     log("ADDR xp      AOB @ " + hex_addr(hit) + "  (XP grants enabled)");
                 } else {
@@ -1186,7 +1195,17 @@ static LONG WINAPI ats_veh(EXCEPTION_POINTERS* ep) {
         ctx->Dr0 = 0;
         ctx->Dr7 &= ~(1ULL << 0);
     } else if (ADDR_XP_WRITE && ip == ADDR_XP_WRITE) {
-        if (g_xp_ptr.load(std::memory_order_relaxed) == 0) {
+        int32_t about_to_write = (int32_t)(ctx->Rdi & 0xFFFFFFFF);
+        if (g_xp_ptr.load(std::memory_order_relaxed) == 0 &&
+            (about_to_write < 0 || about_to_write > 2000000)) {
+            // Not an XP value (same bound as the stale-pointer check): the
+            // instruction at this address is not the XP write in this game
+            // build.  Stop breaking here and let the value scanner find XP.
+            log("XP breakpoint hit with implausible value " + std::to_string(about_to_write) +
+                " — disabling XP breakpoint, value scanner will take over",
+                SCS_LOG_TYPE_warning);
+            ADDR_XP_WRITE = 0;
+        } else if (g_xp_ptr.load(std::memory_order_relaxed) == 0) {
             g_xp_ptr.store(ctx->Rsi, std::memory_order_relaxed);
             log("Memory: XP pointer captured " + hex_addr(ctx->Rsi));
             // The instruction (MOV [RSI+0x62C], EDI) hasn't executed yet; EDI holds

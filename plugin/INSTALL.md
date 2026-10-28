@@ -155,6 +155,14 @@ The plugin creates and uses these files in:
     nothing is ever lost.
   - The scanner needs a non-trivial balance to work (money > $1,000); a
     brand-new profile with almost no cash locks on once you earn some.
+  - XP also has a byte-pattern search. Since v2.24.0 it is used only when the
+    pattern matches exactly once and the value being written looks like XP;
+    otherwise the log says `AOB ambiguous` / `implausible value` and the value
+    scanner handles XP instead.
+  - The visited-city counter has **no** scanner. If `ADDR city FAIL@` appears,
+    city checks still fire from delivery hints, truck position and save-file
+    polling (on save/sleep), just not the instant you pass through a city.
+    Restore instant detection with `city_rva` below.
 - **Optional manual override** (skips the scan, instant from the first launch):
   find the new instruction addresses (Cheat Engine: "money increase" /
   "XP write" / "visited-city count write") and create
