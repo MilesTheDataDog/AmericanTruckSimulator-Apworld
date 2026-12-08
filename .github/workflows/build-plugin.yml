@@ -29,6 +29,12 @@ jobs:
             binutils-mingw-w64-x86-64 \
             cmake
 
+      - name: Unit-test address learning (decoder, signature matcher)
+        run: |
+          g++ -std=c++17 -O2 -Wall -Wextra -I plugin/src \
+            plugin/tests/test_addr_learn.cpp -o test_addr_learn
+          ./test_addr_learn
+
       - name: Download nlohmann/json single-header
         run: |
           mkdir -p plugin/vendor/nlohmann

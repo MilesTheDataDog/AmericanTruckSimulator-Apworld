@@ -64,12 +64,13 @@
 #include "amtrucks/scssdk_telemetry_ats.h"
 
 #include "nlohmann/json.hpp"
+#include "addr_learn.hpp"
 
 using json = nlohmann::json;
 namespace fs = std::filesystem;
 
 // ── Plugin version ─────────────────────────────────────────────────────────────
-static const char* PLUGIN_VERSION = "2.24.0";
+static const char* PLUGIN_VERSION = "2.25.0";
 
 // ── Communication file paths ───────────────────────────────────────────────────
 static fs::path g_comm_dir;
@@ -140,6 +141,10 @@ struct ItemState {
     // hard-coded instruction addresses no longer verify (game update).
     long long save_money           = -1;   // -1 = not provided
     int       save_xp              = -1;
+    // Visited cities from the save (count + sorted SCS tokens), ground truth
+    // for the city-counter scanner.
+    long long save_city_count      = -1;
+    std::vector<uint64_t> save_city_tokens;
 };
 
 static ItemState g_items;
@@ -934,22 +939,557 @@ static bool write_xp_value(uintptr_t primary, int32_t newval) {
 
 // Kick off a scan pass on a worker thread if one isn't already running and a
 // field still needs finding.  Called from the frame poll.
+static void city_scan_pass();   // defined with the address-learning code below
+
 static void maybe_start_value_scan() {
     bool need_money = (g_money_ptr.load(std::memory_order_relaxed) == 0 && ADDR_MONEY_INC == 0);
     bool need_xp    = (g_xp_ptr.load(std::memory_order_relaxed)   == 0 && ADDR_XP_WRITE   == 0);
-    if (!need_money && !need_xp) return;
+    bool need_city  = (g_city_ptr.load(std::memory_order_relaxed)  == 0 && ADDR_CITY_COUNT == 0);
+    bool vals_known, cities_known;
     {
         std::lock_guard<std::mutex> lock(g_state_mutex);
-        if (g_items.save_money <= 1000 && g_items.save_xp <= 100) return;  // nothing usable yet
+        vals_known   = !(g_items.save_money <= 1000 && g_items.save_xp <= 100);
+        cities_known = g_items.save_city_count >= 2 && !g_items.save_city_tokens.empty();
     }
+    bool run_vals = (need_money || need_xp) && vals_known;
+    bool run_city = need_city && cities_known;
+    if (!run_vals && !run_city) return;
     if (g_scanning.exchange(true)) return;  // a pass is already in flight
-    std::thread([]() {
-        try { value_scan_pass(); } catch (...) {}
+    std::thread([run_vals, run_city]() {
+        try {
+            if (run_vals) value_scan_pass();
+            if (run_city) city_scan_pass();
+        } catch (...) {}
         g_scanning.store(false, std::memory_order_release);
     }).detach();
 }
 
+// ── Address learning (no Cheat Engine) ─────────────────────────────────────────
+//
+// Every game update moves the three instructions the plugin breaks on.  How
+// they move follows no arithmetic pattern (consecutive builds shift each one by
+// unrelated amounts), but the machine code AROUND each instruction barely
+// changes: only call/jump targets and RIP-relative displacements inside it do.
+// So instead of a human re-finding addresses after each update:
+//
+//  * Each game build is fingerprinted (PE timestamp, image size and a CRC of
+//    sampled code pages).
+//  * Whenever an instruction is known for a build, its RVA and the 128 bytes
+//    around it are stored in archipelago/learned_addresses.json.  That file is
+//    a per-build history — the data for studying how the code changes — and
+//    its byte contexts are the signatures used on the next update.
+//  * On a build with no known address, the address is predicted from stored
+//    signatures (addrlearn::find_signature), accepted only when the match is
+//    strong and unambiguous, and still checked at the first breakpoint hit.
+//  * Failing that, the value scanner finds the live VALUE, and a hardware
+//    write-watchpoint (DR3) on it catches the instruction that writes it —
+//    Cheat Engine's "find out what writes to this address".  The result is
+//    stored for this build, so every later launch breaks on it directly.
+
+enum AddrTarget { T_MONEY = 0, T_XP = 1, T_CITY = 2, T_COUNT = 3 };
+static const char* const TARGET_NAME[T_COUNT]   = {"money", "xp", "city"};
+static const ptrdiff_t   TARGET_OFFSET[T_COUNT] = {MONEY_OFFSET, XP_OFFSET, CITY_CNT_OFFSET};
+static const int         TARGET_WIDTH[T_COUNT]  = {8, 4, 8};
+static const size_t      SIG_HALF = 64;   // context bytes stored on each side
+
+static uintptr_t* target_slot(int t) {
+    return t == T_MONEY ? &ADDR_MONEY_INC : t == T_XP ? &ADDR_XP_WRITE : &ADDR_CITY_COUNT;
+}
+
+// Decoded form of each resolved instruction (read by the VEH) and where the
+// address came from: builtin / override / learned / aob / signature.
+static addrlearn::StoreInsn g_insn[T_COUNT];
+static std::string g_addr_source[T_COUNT];
+
+static uintptr_t   g_module_base = 0;
+static size_t      g_module_size = 0;
+static std::string g_build_fp;            // e.g. "6912A0F3-03A4C000-01F2A3B0"
+static json        g_learned;             // learned_addresses.json contents
+static std::mutex  g_learned_mutex;
+
+// Data watchpoint (DR3) state.  Armed by learn_tick, consumed by the VEH.
+static std::atomic<uintptr_t> g_watch_addr{0};
+static std::atomic<int>       g_watch_target{-1};
+static std::atomic<int>       g_watch_misses{0};
+static const int              WATCH_MAX_MISSES = 64;
+struct LearnSlot {
+    int       target = -1;
+    uintptr_t watch = 0;
+    uintptr_t insn_addr = 0;
+    addrlearn::StoreInsn insn;
+};
+static LearnSlot        g_learn_slot;
+static std::atomic<int> g_learn_state{0};     // 0 empty, 1 being written, 2 ready
+static std::atomic<unsigned> g_reject_mask{0}; // bit t: VEH rejected address t
+static size_t g_watch_idx[T_COUNT]  = {};      // which scan target is being watched
+static bool   g_learn_done[T_COUNT] = {};      // nothing more to learn this session
+
+// Visited-city counter found by the city scanner (no breakpoint needed).
+static std::mutex g_city_targets_mutex;
+static std::vector<uintptr_t> g_city_targets;  // count addresses that passed
+static std::atomic<bool> g_city_via_scan{false};
+
+static std::string hex_rva(uintptr_t v) {
+    std::ostringstream o;
+    o << "0x" << std::hex << std::uppercase << v;
+    return o.str();
+}
+static std::string hex_signed(int64_t v) {
+    return (v < 0 ? "-" : "") + hex_rva((uintptr_t)(v < 0 ? -v : v));
+}
+
+// PE header of the running game: fingerprint + executable sections.
+struct PeInfo {
+    uint32_t timestamp = 0, image_size = 0;
+    std::vector<std::pair<uint32_t, uint32_t>> exec_sections;  // (rva, size)
+};
+static PeInfo read_pe_info(uintptr_t base) {
+    PeInfo pi;
+    std::vector<uint8_t> hdr(4096);
+    SIZE_T n = 0;
+    if (!ReadProcessMemory(GetCurrentProcess(), (LPCVOID)base, hdr.data(), hdr.size(), &n) ||
+        n < sizeof(IMAGE_DOS_HEADER))
+        return pi;
+    auto* dos = reinterpret_cast<IMAGE_DOS_HEADER*>(hdr.data());
+    if (dos->e_magic != IMAGE_DOS_SIGNATURE || dos->e_lfanew < 0 ||
+        (size_t)dos->e_lfanew + sizeof(IMAGE_NT_HEADERS64) > n)
+        return pi;
+    auto* nt = reinterpret_cast<IMAGE_NT_HEADERS64*>(hdr.data() + dos->e_lfanew);
+    if (nt->Signature != IMAGE_NT_SIGNATURE) return pi;
+    pi.timestamp  = nt->FileHeader.TimeDateStamp;
+    pi.image_size = nt->OptionalHeader.SizeOfImage;
+    auto* sec = IMAGE_FIRST_SECTION(nt);
+    for (int i = 0; i < nt->FileHeader.NumberOfSections; ++i, ++sec) {
+        if ((uint8_t*)(sec + 1) > hdr.data() + n) break;
+        if (sec->Characteristics & IMAGE_SCN_MEM_EXECUTE)
+            pi.exec_sections.push_back({sec->VirtualAddress, sec->Misc.VirtualSize});
+    }
+    return pi;
+}
+
+// Is there a store instruction of the target's width at addr?  Fills *out.
+static bool decode_at(uintptr_t addr, int t, addrlearn::StoreInsn* out) {
+    uint8_t buf[16] = {};
+    SIZE_T n = 0;
+    if (!addr || !ReadProcessMemory(GetCurrentProcess(), (LPCVOID)addr, buf, sizeof(buf), &n) ||
+        n != sizeof(buf))
+        return false;
+    addrlearn::StoreInsn s;
+    if (!addrlearn::decode_store(buf, sizeof(buf), &s) || s.width != TARGET_WIDTH[t]) return false;
+    *out = s;
+    return true;
+}
+
+static fs::path learned_file() { return g_comm_dir / "learned_addresses.json"; }
+
+static void load_learned() {
+    std::lock_guard<std::mutex> lk(g_learned_mutex);
+    g_learned = json::object();
+    try {
+        if (fs::exists(learned_file())) {
+            std::ifstream in(learned_file());
+            g_learned = json::parse(in);
+        }
+    } catch (const std::exception& e) {
+        log(std::string("learned_addresses.json unreadable (starting fresh): ") + e.what(),
+            SCS_LOG_TYPE_warning);
+        g_learned = json::object();
+    }
+    if (!g_learned.is_object()) g_learned = json::object();
+    if (!g_learned.contains("builds") || !g_learned["builds"].is_object())
+        g_learned["builds"] = json::object();
+    g_learned["format"] = 1;
+}
+
+static void save_learned_locked() {
+    try {
+        fs::path tmp = learned_file();
+        tmp += ".tmp";
+        { std::ofstream f(tmp); f << g_learned.dump(2); }
+        fs::rename(tmp, learned_file());
+    } catch (const std::exception& e) {
+        log(std::string("Could not write learned_addresses.json: ") + e.what(),
+            SCS_LOG_TYPE_warning);
+    }
+}
+
+// learned_addresses.json is meant to be shared and may be hand-edited, so
+// nothing here trusts its shape: every level is type-checked, and readers wrap
+// field access in try/catch (a wrong field type throws json::type_error).
+static json& build_entry_locked() {
+    json& b = g_learned["builds"][g_build_fp];
+    if (!b.is_object() || b.empty()) {
+        b = json::object();
+        b["first_seen"] = (long long)std::time(nullptr);
+        b["sdk_game_version"] = g_game_version_str;
+        b["image_size"] = hex_rva(g_module_size);
+    }
+    if (!b.contains("targets") || !b["targets"].is_object()) b["targets"] = json::object();
+    return b;
+}
+
+// The stored entry for target t in build fp, or nullptr if absent/malformed.
+static const json* learned_entry_locked(const std::string& fp, int t) {
+    const json& builds = g_learned["builds"];
+    auto bi = builds.find(fp);
+    if (bi == builds.end() || !bi->is_object()) return nullptr;
+    auto tg = bi->find("targets");
+    if (tg == bi->end() || !tg->is_object()) return nullptr;
+    auto e = tg->find(TARGET_NAME[t]);
+    if (e == tg->end() || !e->is_object()) return nullptr;
+    return &*e;
+}
+
+// Store an instruction (and the bytes around it) for this build.  Skips the
+// file write when an identical usable entry is already there.
+static void record_target(int t, uintptr_t addr, const std::string& source, bool usable,
+                          const std::string& note = "", bool confirmed = true) {
+    if (!addr || !g_module_base || g_build_fp.empty()) return;
+    addrlearn::StoreInsn s;
+    bool decoded = false;
+    {
+        uint8_t ib[16] = {};
+        SIZE_T n = 0;
+        if (ReadProcessMemory(GetCurrentProcess(), (LPCVOID)addr, ib, sizeof(ib), &n) &&
+            n == sizeof(ib))
+            decoded = addrlearn::decode_store(ib, sizeof(ib), &s);
+    }
+    uintptr_t lo = std::max<uintptr_t>(g_module_base, addr - SIG_HALF);
+    uintptr_t hi = std::min<uintptr_t>(g_module_base + g_module_size, addr + SIG_HALF);
+    if (addr < g_module_base || addr >= hi) return;   // writer outside amtrucks.exe
+    std::vector<uint8_t> ctxb(hi - lo);
+    SIZE_T n = 0;
+    if (!ReadProcessMemory(GetCurrentProcess(), (LPCVOID)lo, ctxb.data(), ctxb.size(), &n) ||
+        n != ctxb.size())
+        return;
+    std::string rva = hex_rva(addr - g_module_base);
+
+    std::lock_guard<std::mutex> lk(g_learned_mutex);
+    try {
+    json& b = build_entry_locked();
+    json& e = b["targets"][TARGET_NAME[t]];
+    if (e.is_object() && e.value("rva", "") == rva && e.value("usable", false) == usable &&
+        e.value("source", "") == source)
+        return;
+    e = json::object();
+    e["rva"]            = rva;
+    e["source"]         = source;
+    e["usable"]         = usable;
+    e["bytes"]          = addrlearn::to_hex(ctxb.data() + (addr - lo),
+                                            decoded ? (size_t)s.len : std::min<size_t>(8, hi - addr));
+    e["context"]        = addrlearn::to_hex(ctxb.data(), ctxb.size());
+    e["context_offset"] = (int)(addr - lo);
+    if (decoded) {
+        e["disp"]  = (long long)s.disp;
+        e["base"]  = s.base;
+        e["src"]   = s.src;
+        e["width"] = s.width;
+        e["rip_relative"] = s.rip_rel;
+    }
+    e["recorded"] = (long long)std::time(nullptr);
+    if (!confirmed) e["confirmed"] = false;   // set true by the first real capture
+    if (!note.empty()) e["note"] = note;
+    save_learned_locked();
+    } catch (const std::exception& ex) {
+        log(std::string("learned_addresses.json: could not record ") + TARGET_NAME[t] + ": " +
+            ex.what(), SCS_LOG_TYPE_warning);
+    }
+}
+
+static void mark_unusable(int t, const std::string& why) {
+    std::lock_guard<std::mutex> lk(g_learned_mutex);
+    json& b = build_entry_locked();
+    json& tg = b["targets"];
+    if (tg.contains(TARGET_NAME[t]) && tg[TARGET_NAME[t]].is_object()) {
+        tg[TARGET_NAME[t]]["usable"] = false;
+        tg[TARGET_NAME[t]]["note"]   = why;
+        save_learned_locked();
+    }
+}
+
+// Mark a stored entry as confirmed by a real breakpoint capture.
+static void mark_confirmed(int t) {
+    std::lock_guard<std::mutex> lk(g_learned_mutex);
+    json& tg = build_entry_locked()["targets"];
+    if (tg.contains(TARGET_NAME[t]) && tg[TARGET_NAME[t]].is_object() &&
+        !tg[TARGET_NAME[t]].value("confirmed", true)) {
+        tg[TARGET_NAME[t]]["confirmed"] = true;
+        save_learned_locked();
+    }
+}
+
+// A usable address previously stored for THIS build, re-checked byte for byte.
+static uintptr_t learned_for_this_build(int t) {
+    std::lock_guard<std::mutex> lk(g_learned_mutex);
+    try {
+        const json* ep = learned_entry_locked(g_build_fp, t);
+        if (!ep) return 0;
+        const json& e = *ep;
+        // Unconfirmed signature predictions are re-predicted each launch
+        // until a breakpoint capture confirms them.
+        if (!e.value("usable", false) || !e.value("confirmed", true)) return 0;
+        uintptr_t addr = g_module_base + (uintptr_t)std::stoull(e.value("rva", "0"), nullptr, 16);
+        std::vector<uint8_t> want;
+        if (!addrlearn::from_hex(e.value("bytes", ""), &want) || want.empty()) return 0;
+        if (!verify_bytes_at(addr, want.data(), std::min<size_t>(want.size(), 16))) return 0;
+        return addr;
+    } catch (...) { return 0; }
+}
+
+// True when this build's entry for t is this exact address and was rejected
+// (e.g. implausible value at its first hit) — never offer it again.
+static bool rejected_for_this_build(int t, uintptr_t addr) {
+    std::lock_guard<std::mutex> lk(g_learned_mutex);
+    try {
+        const json* ep = learned_entry_locked(g_build_fp, t);
+        if (!ep) return false;
+        const json& e = *ep;
+        return !e.value("usable", true) &&
+               (uintptr_t)std::stoull(e.value("rva", "0"), nullptr, 16) == addr - g_module_base;
+    } catch (...) { return false; }
+}
+
+// Predict the target's address in this build from signatures stored for other
+// builds.  Returns 0 unless some signature gives a strong, unambiguous match at
+// an instruction of the right width.
+static uintptr_t predict_by_signature(int t, const PeInfo& pi, std::string* why) {
+    struct Sig { std::string fp; std::vector<uint8_t> ctx; size_t off; long long seen = 0; };
+    std::vector<Sig> sigs;
+    {
+        std::lock_guard<std::mutex> lk(g_learned_mutex);
+        for (auto it = g_learned["builds"].begin(); it != g_learned["builds"].end(); ++it) {
+            if (it.key() == g_build_fp) continue;
+            const json* ep = learned_entry_locked(it.key(), t);
+            if (!ep) continue;
+            try {
+                const json& e = *ep;
+                if (!e.value("usable", false) || !e.value("confirmed", true)) continue;
+                Sig sg;
+                sg.fp = it.key();
+                sg.off = (size_t)e.value("context_offset", 0);
+                sg.seen = it.value().value("first_seen", (long long)0);
+                if (addrlearn::from_hex(e.value("context", ""), &sg.ctx) && sg.off < sg.ctx.size())
+                    sigs.push_back(std::move(sg));
+            } catch (const std::exception&) {}   // malformed entry: skip it
+        }
+    }
+    if (sigs.empty()) { *why = "no signature from an earlier build yet"; return 0; }
+    // Newest builds first; their code is the closest to this one.  Three is
+    // plenty and keeps the first launch after an update quick.
+    std::sort(sigs.begin(), sigs.end(), [](const Sig& a, const Sig& b) { return a.seen > b.seen; });
+    if (sigs.size() > 3) sigs.resize(3);
+
+    uintptr_t best_addr = 0;
+    double best_score = 0.0;
+    std::string best_note = "no confident match";
+    for (const auto& sec : pi.exec_sections) {
+        std::vector<uint8_t> text(sec.second);
+        SIZE_T n = 0;
+        if (!ReadProcessMemory(GetCurrentProcess(), (LPCVOID)(g_module_base + sec.first),
+                               text.data(), text.size(), &n) || n == 0)
+            continue;
+        text.resize(n);
+        for (const auto& sg : sigs) {
+            addrlearn::SigMatch m = addrlearn::find_signature(text.data(), text.size(),
+                                                              sg.ctx.data(), sg.ctx.size(), sg.off);
+            std::ostringstream o;
+            o << "signature from " << sg.fp << ": best " << (int)(m.best * 100)
+              << "% vs runner-up " << (int)(m.second * 100) << "%";
+            if (!addrlearn::sig_accepted(m)) {
+                if (!best_addr) best_note = o.str() + " (rejected)";
+                continue;
+            }
+            uintptr_t a = g_module_base + sec.first + (uintptr_t)m.pos;
+            addrlearn::StoreInsn s;
+            if (!decode_at(a, t, &s)) {
+                if (!best_addr) best_note = o.str() + " (not a store of the right width)";
+                continue;
+            }
+            if (m.best > best_score) { best_score = m.best; best_addr = a; best_note = o.str(); }
+        }
+    }
+    *why = best_note;
+    return best_addr;
+}
+
+// ── Visited-city counter scan ─────────────────────────────────────────────────
+// The city counter has no value the client can predict exactly enough for the
+// plain value scanner (small numbers are everywhere in memory).  But the client
+// knows the save's visited-city COUNT and TOKENS, and the counter sits next to
+// a pointer to the visited-city array (the layout probe_city_candidates reads).
+// A hit therefore must hold the count AND point at an array whose first and
+// last entries are cities the player has actually visited — a very strong
+// filter.  The pointer is only ever READ (to notice new cities), never written.
+
+static bool looks_like_user_ptr(uint64_t v) {
+    return v >= 0x10000ULL && v <= 0x00007FFFFFFFFFFFULL;
+}
+
+static bool city_struct_ok(uintptr_t count_addr, uint64_t count,
+                           const std::vector<uint64_t>& toks) {
+    if (count < 1 || count > 10000 || toks.empty()) return false;
+    auto in_set = [&](uint64_t v) { return std::binary_search(toks.begin(), toks.end(), v); };
+    auto elem_ok = [&](uint64_t elem) {
+        if (in_set(elem)) return true;
+        if (!looks_like_user_ptr(elem)) return false;
+        for (ptrdiff_t o : {0x0, 0x8, 0x10, 0x18}) {
+            uint64_t v = 0;
+            if (read_u64_quiet((uintptr_t)(elem + o), &v) && in_set(v)) return true;
+        }
+        return false;
+    };
+    uintptr_t cp = count_addr - CITY_CNT_OFFSET;
+    for (ptrdiff_t arr_off : {0x0, 0x8, 0x18}) {
+        uint64_t arr = 0;
+        if (!read_u64_quiet(cp + arr_off, &arr) || !looks_like_user_ptr(arr)) continue;
+        for (size_t stride : {(size_t)8, (size_t)16}) {
+            uint64_t first = 0, last = 0;
+            if (!read_u64_quiet((uintptr_t)arr, &first) ||
+                !read_u64_quiet((uintptr_t)(arr + (count - 1) * stride), &last))
+                continue;
+            if (elem_ok(first) && elem_ok(last)) return true;
+        }
+    }
+    return false;
+}
+
+struct CityScanState {
+    std::vector<uintptr_t> cands;
+    long long base_count = -1;      // save count the candidates were found with
+    long long failed_count = -1;    // save count a full scan found nothing for
+    int passes = 0;
+};
+static CityScanState g_city_scan;           // guarded by g_city_scan_mutex
+static std::mutex g_city_scan_mutex;
+static unsigned   g_city_scan_gen = 0;      // bumped by reset; stale results are dropped
+
+static void reset_city_scan() {
+    {
+        std::lock_guard<std::mutex> lock(g_city_scan_mutex);
+        g_city_scan = CityScanState();
+        ++g_city_scan_gen;
+    }
+    g_city_via_scan.store(false, std::memory_order_relaxed);
+    std::lock_guard<std::mutex> tl(g_city_targets_mutex);
+    g_city_targets.clear();
+}
+
+// Runs on the scanner worker thread.  Works on a copy of the state so the
+// game thread (reset_city_scan) never waits for a multi-second memory scan.
+static void city_scan_pass() {
+    long long n_save;
+    std::vector<uint64_t> toks;
+    {
+        std::lock_guard<std::mutex> lock(g_state_mutex);
+        n_save = g_items.save_city_count;
+        toks   = g_items.save_city_tokens;
+    }
+    if (n_save < 2 || toks.empty()) return;
+    CityScanState cs;
+    unsigned gen;
+    {
+        std::lock_guard<std::mutex> lock(g_city_scan_mutex);
+        cs = g_city_scan;
+        gen = g_city_scan_gen;
+    }
+    auto publish = [&]() {
+        std::lock_guard<std::mutex> lock(g_city_scan_mutex);
+        if (gen == g_city_scan_gen) g_city_scan = cs;
+        return gen == g_city_scan_gen;
+    };
+
+    if (cs.cands.empty()) {
+        if (cs.failed_count == n_save) return;   // already scanned for this count
+        HANDLE proc = GetCurrentProcess();
+        MEMORY_BASIC_INFORMATION mbi;
+        uintptr_t addr = 0;
+        const size_t CHUNK = 4 * 1024 * 1024;
+        std::vector<uint8_t> buf(CHUNK);
+        size_t raw_hits = 0;
+        while (VirtualQueryEx(proc, (LPCVOID)addr, &mbi, sizeof(mbi)) == sizeof(mbi)) {
+            uintptr_t region_base = (uintptr_t)mbi.BaseAddress;
+            size_t region_size = mbi.RegionSize;
+            uintptr_t next = region_base + region_size;
+            if (next <= addr) break;
+            addr = next;
+            if (mbi.State != MEM_COMMIT || (mbi.Protect & PAGE_GUARD)) continue;
+            if (!(mbi.Protect & (PAGE_READWRITE | PAGE_WRITECOPY |
+                                 PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY))) continue;
+            for (size_t off = 0; off < region_size; off += CHUNK) {
+                size_t toRead = std::min(CHUNK, region_size - off);
+                SIZE_T got = 0;
+                if (!ReadProcessMemory(proc, (LPCVOID)(region_base + off), buf.data(), toRead, &got))
+                    continue;
+                for (size_t i = 0; i + 8 <= got; i += 8) {
+                    uint64_t v;
+                    memcpy(&v, buf.data() + i, 8);
+                    if (v != (uint64_t)n_save) continue;
+                    ++raw_hits;
+                    // Cheap prefilter from the buffer: the array pointer must sit
+                    // right next to the count (-0x10, -0x8 or +0x8).
+                    bool ptr_near = false;
+                    for (ptrdiff_t d : {-16, -8, 8}) {
+                        ptrdiff_t j = (ptrdiff_t)i + d;
+                        if (j < 0 || j + 8 > (ptrdiff_t)got) continue;
+                        uint64_t q;
+                        memcpy(&q, buf.data() + j, 8);
+                        if (looks_like_user_ptr(q)) { ptr_near = true; break; }
+                    }
+                    if (!ptr_near) continue;
+                    uintptr_t a = region_base + off + i;
+                    if (city_struct_ok(a, v, toks) && cs.cands.size() < 64) cs.cands.push_back(a);
+                }
+            }
+        }
+        log("City scan: " + std::to_string(raw_hits) + " cells hold " + std::to_string(n_save) +
+            ", " + std::to_string(cs.cands.size()) + " look like the visited-city list");
+        if (cs.cands.empty()) { cs.failed_count = n_save; publish(); return; }
+        cs.base_count = n_save;
+        cs.passes = 1;
+    } else {
+        // Re-check.  Validate against the count the candidates were found with:
+        // a live counter that just counted a new city has, as its newest entry,
+        // a city the save does not list yet, but entries [0] and [base-1] are
+        // still known cities.  If some candidates moved and others did not,
+        // the ones that moved are live.
+        std::vector<uintptr_t> keep, moved;
+        for (uintptr_t a : cs.cands) {
+            uint64_t v = 0;
+            if (!read_u64_quiet(a, &v) || (long long)v < cs.base_count ||
+                !city_struct_ok(a, (uint64_t)cs.base_count, toks))
+                continue;
+            keep.push_back(a);
+            if ((long long)v > cs.base_count) moved.push_back(a);
+        }
+        if (!moved.empty() && moved.size() < keep.size()) keep = moved;
+        cs.cands = keep;
+        cs.passes++;
+        if (cs.cands.empty()) cs = CityScanState();
+    }
+
+    bool commit = !cs.cands.empty() &&
+                  (cs.cands.size() == 1 || (cs.passes >= 3 && cs.cands.size() <= 4));
+    if (!publish() || !commit) return;
+    {
+        std::lock_guard<std::mutex> tl(g_city_targets_mutex);
+        g_city_targets = cs.cands;
+    }
+    g_city_ptr.store(cs.cands[0] - CITY_CNT_OFFSET, std::memory_order_relaxed);
+    g_city_via_scan.store(true, std::memory_order_relaxed);
+    log("City counter FOUND via scan @ " + hex_addr(cs.cands[0]) + " (" +
+        std::to_string(cs.cands.size()) + " candidate(s)) — instant city detection restored");
+}
+
 // Called once at plugin init.  Fills ADDR_MONEY_INC / ADDR_XP_WRITE / ADDR_CITY_COUNT.
+//
+// Per target, the first source that yields a valid store instruction wins:
+//   1. addresses.json override (manual; any store of the right width)
+//   2. learned_addresses.json entry for THIS build (exact bytes re-checked)
+//   3. built-in RVA (exact original instruction bytes)
+//   4. XP only: byte-pattern search, if the pattern is unique
+//   5. signature prediction from an earlier build's stored context
+// Whatever is found is recorded for this build, which is what builds the
+// signature library for the next update.
 static void resolve_addresses() {
     HMODULE hMod = GetModuleHandleA("amtrucks.exe");
     if (!hMod) {
@@ -964,90 +1504,116 @@ static void resolve_addresses() {
         " size=" + std::to_string(imgSize / 1024) + " KB  "
         "(friend_base=" + hex_addr(FRIEND_BASE) + ")");
 
-    uintptr_t money_rva = MONEY_RVA;
-    uintptr_t xp_rva    = XP_RVA;
-    uintptr_t city_rva  = CITY_RVA;
-    load_rva_overrides(money_rva, xp_rva, city_rva);
-
-    // ── Money ──────────────────────────────────────────────────────────────────
+    g_module_base = base;
+    g_module_size = imgSize;
+    PeInfo pi = read_pe_info(base);
     {
-        uintptr_t addr = base + money_rva;
-        uint8_t   found[8] = {};
-        SIZE_T    n = 0;
-        ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<LPCVOID>(addr),
-                          found, sizeof(MONEY_PATTERN), &n);
-        if (verify_bytes_at(addr, MONEY_PATTERN, sizeof(MONEY_PATTERN))) {
-            ADDR_MONEY_INC = addr;
-            log("ADDR money   OK  @ " + hex_addr(addr) +
-                "  bytes=" + bytes_hex(found, sizeof(MONEY_PATTERN)));
-        } else {
-            log("ADDR money   FAIL@ " + hex_addr(addr) +
-                "  found=" + bytes_hex(found, n) +
-                "  want=" + bytes_hex(MONEY_PATTERN, sizeof(MONEY_PATTERN)) +
-                "  (game update likely moved this instruction — live money grants "
-                "disabled; the AP client will deliver grants via the save file. "
-                "To restore live grants, put the new RVA in archipelago/addresses.json)",
-                SCS_LOG_TYPE_warning);
-        }
-    }
-
-    // ── XP — try RVA first, then AOB scan (6-byte pattern is fairly unique) ──
-    {
-        uintptr_t addr = base + xp_rva;
-        uint8_t   found[8] = {};
-        SIZE_T    n = 0;
-        ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<LPCVOID>(addr),
-                          found, sizeof(XP_PATTERN), &n);
-        if (verify_bytes_at(addr, XP_PATTERN, sizeof(XP_PATTERN))) {
-            ADDR_XP_WRITE = addr;
-            log("ADDR xp      OK  @ " + hex_addr(addr) +
-                "  bytes=" + bytes_hex(found, sizeof(XP_PATTERN)));
-        } else {
-            log("ADDR xp      FAIL@ " + hex_addr(addr) +
-                "  found=" + bytes_hex(found, n) +
-                "  want=" + bytes_hex(XP_PATTERN, sizeof(XP_PATTERN)) +
-                "  — trying AOB scan...",
-                SCS_LOG_TYPE_warning);
-            if (imgSize > 0) {
-                uintptr_t hit = aob_scan(base, imgSize, XP_PATTERN, sizeof(XP_PATTERN));
-                // A second match means the pattern is ambiguous in this build;
-                // breaking on the wrong one would inject XP into an unrelated
-                // write.  Leave ADDR_XP_WRITE at 0 so the value scanner, which
-                // proves an address tracks the real XP, takes over instead.
-                uintptr_t dup = hit ? aob_scan(hit + 1, imgSize - (hit + 1 - base),
-                                               XP_PATTERN, sizeof(XP_PATTERN)) : 0;
-                if (hit && dup) {
-                    log("ADDR xp      AOB ambiguous (" + hex_addr(hit) + ", " + hex_addr(dup) +
-                        ") — using the value scanner instead", SCS_LOG_TYPE_warning);
-                } else if (hit) {
-                    ADDR_XP_WRITE = hit;
-                    log("ADDR xp      AOB @ " + hex_addr(hit) + "  (XP grants enabled)");
-                } else {
-                    log("ADDR xp      AOB found no match — XP grants disabled",
-                        SCS_LOG_TYPE_warning);
-                }
+        // Timestamp + image size alone can collide (reproducible builds reuse
+        // timestamps; small updates keep the size), so a CRC of sampled code
+        // pages is added — see addrlearn::FP_SAMPLE_*.
+        uint32_t crc = 0;
+        std::vector<uint8_t> page(addrlearn::FP_SAMPLE_LEN);
+        for (const auto& sec : pi.exec_sections) {
+            for (size_t off = 0; off < sec.second; off += addrlearn::FP_SAMPLE_STRIDE) {
+                size_t len = std::min<size_t>(addrlearn::FP_SAMPLE_LEN, sec.second - off);
+                SIZE_T got = 0;
+                if (ReadProcessMemory(GetCurrentProcess(), (LPCVOID)(base + sec.first + off),
+                                      page.data(), len, &got) && got == len)
+                    crc = addrlearn::crc32_update(crc, page.data(), len);
             }
         }
+        char fp[40];
+        snprintf(fp, sizeof(fp), "%08X-%08X-%08X", (unsigned)pi.timestamp,
+                 (unsigned)pi.image_size, (unsigned)crc);
+        g_build_fp = fp;
+    }
+    load_learned();
+    {
+        std::lock_guard<std::mutex> lk(g_learned_mutex);
+        bool known = g_learned["builds"].contains(g_build_fp);
+        log("Game build fingerprint: " + g_build_fp +
+            (known ? " (seen before)" : " (new build — learning addresses)") +
+            "; learned_addresses.json holds " +
+            std::to_string(g_learned["builds"].size()) + " build(s)");
     }
 
-    // ── City count ─────────────────────────────────────────────────────────────
-    {
-        uintptr_t addr = base + city_rva;
-        uint8_t   found[8] = {};
-        SIZE_T    n = 0;
-        ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<LPCVOID>(addr),
-                          found, sizeof(CITY_PATTERN), &n);
-        if (verify_bytes_at(addr, CITY_PATTERN, sizeof(CITY_PATTERN))) {
-            ADDR_CITY_COUNT = addr;
-            log("ADDR city    OK  @ " + hex_addr(addr) +
-                "  bytes=" + bytes_hex(found, sizeof(CITY_PATTERN)));
+    uintptr_t override_rva[T_COUNT] = {0, 0, 0};
+    load_rva_overrides(override_rva[T_MONEY], override_rva[T_XP], override_rva[T_CITY]);
+
+    static const uintptr_t BUILTIN_RVA[T_COUNT] = {MONEY_RVA, XP_RVA, CITY_RVA};
+    static const uint8_t* const PATTERN[T_COUNT] = {MONEY_PATTERN, XP_PATTERN, CITY_PATTERN};
+    static const size_t PATTERN_LEN[T_COUNT] = {sizeof(MONEY_PATTERN), sizeof(XP_PATTERN),
+                                                sizeof(CITY_PATTERN)};
+    static const char* const LABEL[T_COUNT] = {"money", "xp   ", "city "};
+
+    for (int t = 0; t < T_COUNT; ++t) {
+        uintptr_t   addr = 0;
+        std::string src;
+        addrlearn::StoreInsn s;
+
+        if (override_rva[t]) {
+            uintptr_t a = base + override_rva[t];
+            if (decode_at(a, t, &s)) { addr = a; src = "override"; }
+            else log(std::string("ADDR ") + LABEL[t] + " override " + hex_rva(override_rva[t]) +
+                     " is not a " + std::to_string(TARGET_WIDTH[t]) + "-byte store — ignored",
+                     SCS_LOG_TYPE_warning);
+        }
+        if (!addr) {
+            uintptr_t a = learned_for_this_build(t);
+            if (a && decode_at(a, t, &s)) { addr = a; src = "learned"; }
+        }
+        if (!addr) {
+            uintptr_t a = base + BUILTIN_RVA[t];
+            uint8_t found[8] = {};
+            SIZE_T n = 0;
+            ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<LPCVOID>(a),
+                              found, PATTERN_LEN[t], &n);
+            if (verify_bytes_at(a, PATTERN[t], PATTERN_LEN[t]) && decode_at(a, t, &s)) {
+                addr = a; src = "builtin";
+            } else {
+                log(std::string("ADDR ") + LABEL[t] + " FAIL@ " + hex_addr(a) +
+                    "  found=" + bytes_hex(found, n) +
+                    "  want=" + bytes_hex(PATTERN[t], PATTERN_LEN[t]) +
+                    "  (game update moved this instruction — trying learned/signature lookup)",
+                    SCS_LOG_TYPE_warning);
+            }
+        }
+        if (!addr && t == T_XP && imgSize > 0) {
+            uintptr_t hit = aob_scan(base, imgSize, XP_PATTERN, sizeof(XP_PATTERN));
+            // A second match means the pattern is ambiguous in this build;
+            // breaking on the wrong one would inject XP into an unrelated write.
+            uintptr_t dup = hit ? aob_scan(hit + 1, imgSize - (hit + 1 - base),
+                                           XP_PATTERN, sizeof(XP_PATTERN)) : 0;
+            if (hit && dup)
+                log("ADDR xp      AOB ambiguous (" + hex_addr(hit) + ", " + hex_addr(dup) + ")",
+                    SCS_LOG_TYPE_warning);
+            else if (hit && decode_at(hit, t, &s)) { addr = hit; src = "aob"; }
+        }
+        if (!addr) {
+            std::string why;
+            uintptr_t a = predict_by_signature(t, pi, &why);
+            if (a && rejected_for_this_build(t, a)) why += " (rejected on an earlier launch)";
+            else if (a && decode_at(a, t, &s)) { addr = a; src = "signature"; }
+            log(std::string("ADDR ") + LABEL[t] + " signature lookup: " + why +
+                (addr ? " -> " + hex_addr(addr) + " (RVA " + hex_rva(addr - base) + ")" : ""));
+        }
+
+        if (addr) {
+            g_insn[t] = s;
+            *target_slot(t) = addr;
+            g_addr_source[t] = src;
+            log(std::string("ADDR ") + LABEL[t] + " OK  @ " + hex_addr(addr) +
+                "  RVA " + hex_rva(addr - base) + "  via " + src);
+            // Predictions stay unconfirmed until a breakpoint capture proves them.
+            if (src != "learned")   // already stored
+                record_target(t, addr, src, true, "", src != "signature");
+        } else if (t == T_CITY) {
+            log("ADDR city   not found — the city scanner will look for the counter once "
+                "the client reports your visited cities; until then city checks use "
+                "delivery hints, truck position and save polling", SCS_LOG_TYPE_warning);
         } else {
-            log("ADDR city    FAIL@ " + hex_addr(addr) +
-                "  found=" + bytes_hex(found, n) +
-                "  want=" + bytes_hex(CITY_PATTERN, sizeof(CITY_PATTERN)) +
-                "  (game update likely moved this instruction — live city detection "
-                "disabled; city checks fall back to save-file polling. "
-                "To restore, put the new RVA in archipelago/addresses.json)",
+            log(std::string("ADDR ") + LABEL[t] + " not found — the value scanner will find it "
+                "and then learn the new instruction (grants use the save file until then)",
                 SCS_LOG_TYPE_warning);
         }
     }
@@ -1058,8 +1624,14 @@ static void resolve_addresses() {
 // Condition/size fields default to 0 (execution breakpoint, correct).
 
 static void set_bp_on_thread(HANDLE thread) {
-    // Skip entirely if no addresses were resolved (avoids spurious single-steps).
-    if (!ADDR_MONEY_INC && !ADDR_XP_WRITE && !ADDR_CITY_COUNT) return;
+    // Skip entirely if nothing is (or ever was) armed: leaves the threads'
+    // debug registers untouched.  Once something was armed we keep going so a
+    // finished watch or a reset pointer gets cleared from every thread.
+    static std::atomic<bool> s_ever_armed{false};
+    uintptr_t watch = g_watch_addr.load(std::memory_order_acquire);
+    bool any = ADDR_MONEY_INC || ADDR_XP_WRITE || ADDR_CITY_COUNT || watch;
+    if (!any && !s_ever_armed.load(std::memory_order_relaxed)) return;
+    if (any) s_ever_armed.store(true, std::memory_order_relaxed);
 
     CONTEXT ctx = {};
     ctx.ContextFlags = CONTEXT_DEBUG_REGISTERS;
@@ -1076,6 +1648,15 @@ static void set_bp_on_thread(HANDLE thread) {
         { ctx.Dr1 = ADDR_XP_WRITE;   ctx.Dr7 |= (1ULL << 2); }
     if (ADDR_CITY_COUNT && g_city_ptr.load(std::memory_order_relaxed)   == 0)
         { ctx.Dr2 = ADDR_CITY_COUNT;  ctx.Dr7 |= (1ULL << 4); }
+    // DR3: data write-watchpoint used to learn which instruction writes a value
+    // (L3 = bit 6, R/W3 = 01 write at bits 28-29, LEN3 at bits 30-31:
+    // 11 = 4 bytes, 10 = 8 bytes; the address must be aligned to the length).
+    if (watch) {
+        int t = g_watch_target.load(std::memory_order_relaxed);
+        bool eight = (t >= 0 && TARGET_WIDTH[t] == 8 && (watch % 8) == 0);
+        ctx.Dr3 = eight ? watch : (watch & ~(uintptr_t)3);
+        ctx.Dr7 |= (1ULL << 6) | (1ULL << 28) | ((eight ? 2ULL : 3ULL) << 30);
+    }
     SetThreadContext(thread, &ctx);
 }
 
@@ -1141,6 +1722,79 @@ static void clear_bp_all_threads() {
 }
 
 // ── Vectored Exception Handler ─────────────────────────────────────────────────
+//
+// Register access by x86 encoding number, so the capture code follows whatever
+// registers the decoded instruction uses (they can change between game builds).
+static DWORD64* ctx_reg(CONTEXT* c, int r) {
+    switch (r) {
+    case addrlearn::REG_RAX: return &c->Rax; case addrlearn::REG_RCX: return &c->Rcx;
+    case addrlearn::REG_RDX: return &c->Rdx; case addrlearn::REG_RBX: return &c->Rbx;
+    case addrlearn::REG_RSP: return &c->Rsp; case addrlearn::REG_RBP: return &c->Rbp;
+    case addrlearn::REG_RSI: return &c->Rsi; case addrlearn::REG_RDI: return &c->Rdi;
+    case addrlearn::REG_R8:  return &c->R8;  case addrlearn::REG_R9:  return &c->R9;
+    case addrlearn::REG_R10: return &c->R10; case addrlearn::REG_R11: return &c->R11;
+    case addrlearn::REG_R12: return &c->R12; case addrlearn::REG_R13: return &c->R13;
+    case addrlearn::REG_R14: return &c->R14; case addrlearn::REG_R15: return &c->R15;
+    default: return nullptr;
+    }
+}
+static void ctx_regs(CONTEXT* c, uint64_t out[16]) {
+    for (int r = 0; r < 16; ++r) out[r] = *ctx_reg(c, r);
+}
+
+// Data watchpoint (DR3) hit: the instruction just executed wrote the watched
+// address.  Walk back from RIP to identify it and hand it to learn_tick()
+// through g_learn_slot.  Kept allocation-free and log-free (exception context).
+static bool veh_watch_hit(CONTEXT* ctx, bool dr6_says_dr3) {
+    uintptr_t w = g_watch_addr.load(std::memory_order_acquire);
+    auto disarm = [&]() {
+        ctx->Dr3 = 0;
+        ctx->Dr7 &= ~((1ULL << 6) | (0xFULL << 28));
+        ctx->Dr6 = 0;
+    };
+    if (!w) {                       // watch already finished on another thread
+        if (dr6_says_dr3) { disarm(); return true; }
+        return false;
+    }
+    int t = g_watch_target.load(std::memory_order_relaxed);
+    if (t < 0 || t >= T_COUNT) { disarm(); return true; }
+
+    uint8_t before[15] = {};
+    SIZE_T n = 0;
+    ReadProcessMemory(GetCurrentProcess(), (LPCVOID)(ctx->Rip - sizeof(before)),
+                      before, sizeof(before), &n);
+    uint64_t regs[16];
+    ctx_regs(ctx, regs);
+    addrlearn::StoreInsn s;
+    int L = (n == sizeof(before))
+        ? addrlearn::find_store_ending_at(before, sizeof(before), ctx->Rip, regs, w,
+                                          (unsigned)TARGET_WIDTH[t], &s)
+        : 0;
+    if (!L) {
+        if (!dr6_says_dr3) return false;   // not our exception after all
+        // A write we cannot decode (e.g. a block copy).  Keep watching for the
+        // next one, but give up eventually so we never slow the game down.
+        if (g_watch_misses.fetch_add(1) + 1 >= WATCH_MAX_MISSES) {
+            g_watch_addr.store(0, std::memory_order_release);
+            disarm();
+        } else {
+            ctx->Dr6 = 0;
+        }
+        return true;
+    }
+    int expected = 0;
+    if (g_learn_state.compare_exchange_strong(expected, 1)) {
+        g_learn_slot.target    = t;
+        g_learn_slot.watch     = w;
+        g_learn_slot.insn_addr = ctx->Rip - (uintptr_t)L;
+        g_learn_slot.insn      = s;
+        g_learn_state.store(2, std::memory_order_release);
+    }
+    g_watch_addr.store(0, std::memory_order_release);
+    disarm();
+    return true;
+}
+
 static LONG WINAPI ats_veh(EXCEPTION_POINTERS* ep) {
     if (ep->ExceptionRecord->ExceptionCode != EXCEPTION_SINGLE_STEP)
         return EXCEPTION_CONTINUE_SEARCH;
@@ -1148,21 +1802,50 @@ static LONG WINAPI ats_veh(EXCEPTION_POINTERS* ep) {
     CONTEXT*  ctx = ep->ContextRecord;
     uintptr_t ip  = ctx->Rip;
 
+    // A data watchpoint traps AFTER the writing instruction (DR6.B3).  DR6 bits
+    // can be stale, so an exec breakpoint address at RIP takes precedence: the
+    // watch simply fires again on the next write.
+    bool exec_hit = (ADDR_MONEY_INC && ip == ADDR_MONEY_INC) ||
+                    (ADDR_XP_WRITE  && ip == ADDR_XP_WRITE)  ||
+                    (ADDR_CITY_COUNT && ip == ADDR_CITY_COUNT);
+    if ((ctx->Dr6 & (1ULL << 3)) && !exec_hit) {
+        veh_watch_hit(ctx, true);
+        return EXCEPTION_CONTINUE_EXECUTION;
+    }
+
+    uint64_t regs[16];
+    ctx_regs(ctx, regs);
+
     // IMPORTANT: always clear the DR for this thread when the breakpoint fires,
     // regardless of whether we capture.  Without this, a thread that hits the
     // instruction after the pointer was already captured (or re-armed on another
     // thread first) would keep generating EXCEPTION_SINGLE_STEP every hit.
+    //
+    // The instruction has NOT executed yet.  Its decoded form (g_insn) says which
+    // register holds the object and which holds the value about to be written,
+    // so the pointer is the destination address minus the field offset.  For a
+    // plain MOV from a register the value is known, which lets us (a) reject a
+    // wrong instruction before trusting it and (b) inject the pending grant into
+    // that register so the game's own write commits it.
     if (ADDR_MONEY_INC && ip == ADDR_MONEY_INC) {
-        if (g_money_ptr.load(std::memory_order_relaxed) == 0) {
-            g_money_ptr.store(ctx->Rdi, std::memory_order_relaxed);
-            log("Memory: money pointer captured " + hex_addr(ctx->Rdi));
-            // The instruction (MOV [RDI+0x10], RCX) hasn't executed yet; RCX holds
-            // the new balance the game is about to write.  Inject our net grant delta
-            // into RCX now so the game's own instruction commits the combined value.
+        const addrlearn::StoreInsn& si = g_insn[T_MONEY];
+        DWORD64* src = (si.mov_from_reg && si.width == 8) ? ctx_reg(ctx, si.src) : nullptr;
+        if (g_money_ptr.load(std::memory_order_relaxed) == 0 && src &&
+            ((long long)*src < -1000000000LL || (long long)*src > 10000000000LL)) {
+            log("Money breakpoint hit with implausible value " +
+                std::to_string((long long)*src) +
+                " — disabling money breakpoint, value scanner will take over",
+                SCS_LOG_TYPE_warning);
+            ADDR_MONEY_INC = 0;
+            g_reject_mask.fetch_or(1u << T_MONEY);
+        } else if (g_money_ptr.load(std::memory_order_relaxed) == 0) {
+            uintptr_t obj = addrlearn::effective_address(si, regs, ip) - MONEY_OFFSET;
+            g_money_ptr.store(obj, std::memory_order_relaxed);
+            log("Memory: money pointer captured " + hex_addr(obj));
             // net_money = granted - deducted (traps); delta can be negative (fine).
             long long net_money = g_items.total_money_granted - g_items.total_money_deducted;
             long long delta = net_money - (long long)g_applied_money;
-            if (delta != 0) {
+            if (src && delta != 0) {
                 // Grants: pay off outstanding clamp-debt first so delivery income is
                 // not permanently lost to a fine that exceeded the previous balance.
                 long long effective_delta = delta;
@@ -1172,13 +1855,13 @@ static LONG WINAPI ats_veh(EXCEPTION_POINTERS* ep) {
                     g_clamped_debt  -= debt_paid;
                 }
                 if (effective_delta != 0) {
-                    long long new_rcx = (long long)ctx->Rcx + effective_delta;
-                    if (new_rcx < 0) {
-                        g_clamped_debt += (long long)(-new_rcx);
-                        new_rcx = 0;
+                    long long new_val = (long long)*src + effective_delta;
+                    if (new_val < 0) {
+                        g_clamped_debt += (long long)(-new_val);
+                        new_val = 0;
                     }
-                    ctx->Rcx = (DWORD64)new_rcx;
-                    g_last_written_money = new_rcx;
+                    *src = (DWORD64)new_val;
+                    g_last_written_money = new_val;
                     if (effective_delta > 0)
                         log("Grant injected at capture: +$" + std::to_string(effective_delta));
                     else
@@ -1191,12 +1874,16 @@ static LONG WINAPI ats_veh(EXCEPTION_POINTERS* ep) {
                 g_applied_money = net_money;
                 g_applied_dirty.store(true, std::memory_order_relaxed);
             }
+            // Not a MOV from a register: nothing to inject into; the regular
+            // apply path writes the pending grant on the next poll.
         }
         ctx->Dr0 = 0;
         ctx->Dr7 &= ~(1ULL << 0);
     } else if (ADDR_XP_WRITE && ip == ADDR_XP_WRITE) {
-        int32_t about_to_write = (int32_t)(ctx->Rdi & 0xFFFFFFFF);
-        if (g_xp_ptr.load(std::memory_order_relaxed) == 0 &&
+        const addrlearn::StoreInsn& si = g_insn[T_XP];
+        DWORD64* src = (si.mov_from_reg && si.width == 4) ? ctx_reg(ctx, si.src) : nullptr;
+        int32_t about_to_write = src ? (int32_t)(*src & 0xFFFFFFFF) : 0;
+        if (g_xp_ptr.load(std::memory_order_relaxed) == 0 && src &&
             (about_to_write < 0 || about_to_write > 2000000)) {
             // Not an XP value (same bound as the stale-pointer check): the
             // instruction at this address is not the XP write in this game
@@ -1205,16 +1892,15 @@ static LONG WINAPI ats_veh(EXCEPTION_POINTERS* ep) {
                 " — disabling XP breakpoint, value scanner will take over",
                 SCS_LOG_TYPE_warning);
             ADDR_XP_WRITE = 0;
+            g_reject_mask.fetch_or(1u << T_XP);
         } else if (g_xp_ptr.load(std::memory_order_relaxed) == 0) {
-            g_xp_ptr.store(ctx->Rsi, std::memory_order_relaxed);
-            log("Memory: XP pointer captured " + hex_addr(ctx->Rsi));
-            // The instruction (MOV [RSI+0x62C], EDI) hasn't executed yet; EDI holds
-            // the new XP value the game is about to write.  Inject our grant delta
-            // into EDI (low 32 bits of RDI) so the game commits the combined value.
+            uintptr_t obj = addrlearn::effective_address(si, regs, ip) - XP_OFFSET;
+            g_xp_ptr.store(obj, std::memory_order_relaxed);
+            log("Memory: XP pointer captured " + hex_addr(obj));
             int delta = g_items.total_xp_granted - g_applied_xp;
-            if (delta > 0) {
-                int32_t new_xp = (int32_t)(ctx->Rdi & 0xFFFFFFFF) + delta;
-                ctx->Rdi = (ctx->Rdi & 0xFFFFFFFF00000000ULL) | (uint32_t)new_xp;
+            if (src && delta > 0) {
+                int32_t new_xp = about_to_write + delta;
+                *src = (*src & 0xFFFFFFFF00000000ULL) | (uint32_t)new_xp;
                 g_applied_xp      = g_items.total_xp_granted;
                 g_last_written_xp = new_xp;
                 g_applied_dirty.store(true, std::memory_order_relaxed);
@@ -1224,17 +1910,197 @@ static LONG WINAPI ats_veh(EXCEPTION_POINTERS* ep) {
         ctx->Dr1 = 0;
         ctx->Dr7 &= ~(1ULL << 2);
     } else if (ADDR_CITY_COUNT && ip == ADDR_CITY_COUNT) {
-        if (g_city_ptr.load(std::memory_order_relaxed) == 0) {
-            g_city_ptr.store(ctx->Rbx, std::memory_order_relaxed);
-            log("Memory: city-count pointer captured " + hex_addr(ctx->Rbx));
+        const addrlearn::StoreInsn& si = g_insn[T_CITY];
+        DWORD64* src = si.mov_from_reg ? ctx_reg(ctx, si.src) : nullptr;
+        if (g_city_ptr.load(std::memory_order_relaxed) == 0 && src && *src > 10000) {
+            log("City breakpoint hit with implausible count " + std::to_string(*src) +
+                " — disabling city breakpoint", SCS_LOG_TYPE_warning);
+            ADDR_CITY_COUNT = 0;
+            g_reject_mask.fetch_or(1u << T_CITY);
+        } else if (g_city_ptr.load(std::memory_order_relaxed) == 0) {
+            uintptr_t obj = addrlearn::effective_address(si, regs, ip) - CITY_CNT_OFFSET;
+            g_city_ptr.store(obj, std::memory_order_relaxed);
+            log("Memory: city-count pointer captured " + hex_addr(obj));
         }
         ctx->Dr2 = 0;
         ctx->Dr7 &= ~(1ULL << 4);
     } else {
-        return EXCEPTION_CONTINUE_SEARCH;
+        // A single-step from one of OUR debug registers whose address is no
+        // longer current must still be swallowed, or it reaches the game as an
+        // unhandled exception and crashes it.  This happens when an address was
+        // rejected (ADDR_* zeroed) while other threads still had it armed, or
+        // when DR3 is still armed on this thread after the watch finished on
+        // another one (or the system did not report DR6).
+        bool ours = false;
+        if ((ctx->Dr7 & (1ULL << 0)) && ip == ctx->Dr0) { ctx->Dr0 = 0; ctx->Dr7 &= ~(1ULL << 0); ours = true; }
+        if ((ctx->Dr7 & (1ULL << 2)) && ip == ctx->Dr1) { ctx->Dr1 = 0; ctx->Dr7 &= ~(1ULL << 2); ours = true; }
+        if ((ctx->Dr7 & (1ULL << 4)) && ip == ctx->Dr2) { ctx->Dr2 = 0; ctx->Dr7 &= ~(1ULL << 4); ours = true; }
+        if (!ours && (ctx->Dr7 & (1ULL << 6))) ours = veh_watch_hit(ctx, true);
+        if (!ours && g_watch_addr.load(std::memory_order_relaxed)) ours = veh_watch_hit(ctx, false);
+        if (!ours) return EXCEPTION_CONTINUE_SEARCH;
     }
 
     return EXCEPTION_CONTINUE_EXECUTION;
+}
+
+// ── Learning driver (frame poll) ──────────────────────────────────────────────
+// Turns VEH results into stored knowledge and arms the next watchpoint.
+//
+//  * An address rejected at its first hit (implausible value) is marked
+//    unusable for this build so the next launch does not retry it.
+//  * A value found by a scanner may live at several addresses (the real one
+//    plus display mirrors), and a mirror's writer must not be learned as the
+//    real one.  So every candidate address is watched in turn, and the result
+//    is trusted only when it is unambiguous: a single address, or exactly one
+//    distinct in-game instruction writing the field at the expected offset.
+//  * A watch that sees no write in time moves to the next address.  Money and
+//    XP change constantly; the city counter only on a new city, so it waits longer.
+struct WatchResult { uintptr_t watch; uintptr_t insn_addr; addrlearn::StoreInsn insn; };
+static std::vector<WatchResult> g_watch_results[T_COUNT];
+static const double WATCH_TIMEOUT_S      = 20 * 60.0;
+static const double CITY_WATCH_TIMEOUT_S = 4 * 3600.0;
+
+static void finish_learning(int t, size_t ntargets) {
+    g_learn_done[t] = true;
+    auto in_module = [](uintptr_t a) {
+        return a >= g_module_base && a < g_module_base + g_module_size;
+    };
+    std::vector<const WatchResult*> ok, field;
+    for (const auto& r : g_watch_results[t]) {
+        if (!in_module(r.insn_addr) || r.insn.width != TARGET_WIDTH[t]) continue;
+        ok.push_back(&r);
+        bool fm = !r.insn.rip_rel && r.insn.base != addrlearn::NO_REG &&
+                  r.insn.disp == TARGET_OFFSET[t];
+        if (fm && std::none_of(field.begin(), field.end(),
+                               [&](const WatchResult* f) { return f->insn_addr == r.insn_addr; }))
+            field.push_back(&r);
+    }
+    const WatchResult* pick = nullptr;
+    std::string note;
+    if (field.size() == 1) { pick = field[0]; note = "learned with a write-watchpoint"; }
+    else if (ntargets == 1 && ok.size() == 1) { pick = ok[0]; note = "learned with a write-watchpoint (single address)"; }
+    if (pick) {
+        log(std::string("LEARNED ") + TARGET_NAME[t] + " write instruction: RVA " +
+            hex_rva(pick->insn_addr - g_module_base) + " — stored for this build; the next "
+            "launch breaks on it directly");
+        record_target(t, pick->insn_addr, "learned_watch", true, note);
+    } else if (!ok.empty()) {
+        note = "ambiguous: " + std::to_string(ok.size()) + " writer(s), " +
+               std::to_string(field.size()) + " at the expected offset";
+        log(std::string("Learning ") + TARGET_NAME[t] + ": " + note +
+            " — kept for reference only, the scanner keeps handling it", SCS_LOG_TYPE_warning);
+        record_target(t, ok[0]->insn_addr, "learned_watch", false, note);
+    } else {
+        log(std::string("Learning ") + TARGET_NAME[t] +
+            ": no usable writer seen in amtrucks.exe this session", SCS_LOG_TYPE_warning);
+    }
+}
+
+static void learn_tick() {
+    unsigned rej = g_reject_mask.exchange(0);
+    for (int t = 0; t < T_COUNT; ++t) {
+        if (!(rej & (1u << t))) continue;
+        log(std::string("Address for ") + TARGET_NAME[t] + " (via " + g_addr_source[t] +
+            ") rejected at its first hit — marked unusable for this build",
+            SCS_LOG_TYPE_warning);
+        mark_unusable(t, "rejected at runtime: implausible value at capture");
+        g_addr_source[t].clear();
+    }
+    if (rej) set_bp_all_threads();   // disarm the rejected address on every thread
+
+    // Signature predictions are provisional.  The first breakpoint capture
+    // confirms one (stored, so later launches load it directly).  One that is
+    // never hit while the value demonstrably changed — two changes in the save
+    // — is the wrong instruction: drop it so the scanner can take over.
+    {
+        static long long s_last_val[T_COUNT] = {LLONG_MIN, LLONG_MIN, LLONG_MIN};
+        static int  s_unhit_changes[T_COUNT] = {};
+        static bool s_confirmed[T_COUNT] = {};
+        long long vals[T_COUNT];
+        {
+            std::lock_guard<std::mutex> lock(g_state_mutex);
+            vals[T_MONEY] = g_items.save_money;
+            vals[T_XP]    = g_items.save_xp;
+            vals[T_CITY]  = g_items.save_city_count;
+        }
+        const uintptr_t ptrs[T_COUNT] = {g_money_ptr.load(), g_xp_ptr.load(), g_city_ptr.load()};
+        for (int t = 0; t < T_COUNT; ++t) {
+            if (s_confirmed[t] || g_addr_source[t] != "signature" || !*target_slot(t)) continue;
+            if (ptrs[t]) {
+                s_confirmed[t] = true;
+                mark_confirmed(t);
+                log(std::string("Signature-predicted ") + TARGET_NAME[t] +
+                    " address confirmed by a live capture — stored for this build");
+                continue;
+            }
+            if (vals[t] < 0) continue;
+            if (s_last_val[t] != LLONG_MIN && vals[t] != s_last_val[t]) s_unhit_changes[t]++;
+            s_last_val[t] = vals[t];
+            if (s_unhit_changes[t] >= 2) {
+                log(std::string("Signature-predicted ") + TARGET_NAME[t] + " address was never "
+                    "hit while the value changed — dropping it; the scanner takes over",
+                    SCS_LOG_TYPE_warning);
+                mark_unusable(t, "never hit while the value changed");
+                *target_slot(t) = 0;
+                g_addr_source[t].clear();
+                set_bp_all_threads();
+            }
+        }
+    }
+
+    static double s_watch_started = 0.0;
+    double now = now_seconds();
+    uintptr_t cur = g_watch_addr.load(std::memory_order_acquire);
+    int wt = g_watch_target.load();
+
+    if (g_learn_state.load(std::memory_order_acquire) == 2) {
+        LearnSlot ls = g_learn_slot;
+        g_learn_state.store(0, std::memory_order_release);
+        g_watch_results[ls.target].push_back({ls.watch, ls.insn_addr, ls.insn});
+        log(std::string("Watch: ") + TARGET_NAME[ls.target] + " @ " + hex_addr(ls.watch) +
+            " written by " + hex_addr(ls.insn_addr) + " [disp " +
+            hex_signed(ls.insn.disp) + ", width " + std::to_string(ls.insn.width) + "]");
+        g_watch_idx[ls.target]++;
+        set_bp_all_threads();               // clear DR3 everywhere
+        cur = 0;
+    } else if (cur && wt >= 0 &&
+               now - s_watch_started > (wt == T_CITY ? CITY_WATCH_TIMEOUT_S : WATCH_TIMEOUT_S)) {
+        log(std::string("Watch on ") + TARGET_NAME[wt] + " @ " + hex_addr(cur) +
+            " saw no write in time — moving on", SCS_LOG_TYPE_warning);
+        g_watch_addr.store(0, std::memory_order_release);
+        g_watch_idx[wt]++;
+        set_bp_all_threads();
+        cur = 0;
+    } else if (!cur && wt >= 0 && g_watch_misses.load() >= WATCH_MAX_MISSES) {
+        // Abandoned by the VEH after too many writes it could not decode.
+        log(std::string("Watch on ") + TARGET_NAME[wt] + " saw only undecodable writes — "
+            "moving on", SCS_LOG_TYPE_warning);
+        g_watch_misses.store(0);
+        g_watch_idx[wt]++;
+        set_bp_all_threads();
+    }
+    if (cur || g_learn_state.load() != 0) return;
+
+    // Arm the next watch: a value found by a scanner whose writer is unknown.
+    for (int t = 0; t < T_COUNT; ++t) {
+        if (g_learn_done[t] || *target_slot(t)) continue;
+        std::vector<uintptr_t> targets;
+        if (t == T_MONEY && g_money_via_scan.load()) { std::lock_guard<std::mutex> tl(g_targets_mutex); targets = g_money_targets; }
+        else if (t == T_XP && g_xp_via_scan.load()) { std::lock_guard<std::mutex> tl(g_targets_mutex); targets = g_xp_targets; }
+        else if (t == T_CITY && g_city_via_scan.load()) { std::lock_guard<std::mutex> tl(g_city_targets_mutex); targets = g_city_targets; }
+        if (targets.empty()) continue;
+        if (g_watch_idx[t] >= targets.size()) { finish_learning(t, targets.size()); continue; }
+        uintptr_t w = targets[g_watch_idx[t]];
+        g_watch_target.store(t);
+        g_watch_misses.store(0);
+        g_watch_addr.store(w, std::memory_order_release);
+        s_watch_started = now;
+        log(std::string("Watching ") + TARGET_NAME[t] + " @ " + hex_addr(w) + " (" +
+            std::to_string(g_watch_idx[t] + 1) + "/" + std::to_string(targets.size()) +
+            ") to learn which instruction writes it — completes on the next change");
+        set_bp_all_threads();
+        return;
+    }
 }
 
 // ── Forward declarations ───────────────────────────────────────────────────────
@@ -1426,8 +2292,34 @@ static void poll_city_count() {
             ") — resetting and re-arming", SCS_LOG_TYPE_warning);
         g_city_ptr.store(0, std::memory_order_relaxed);
         g_prev_city_count = UINT64_MAX;  // reset baseline for next capture
+        if (g_city_via_scan.load(std::memory_order_relaxed)) reset_city_scan();
         set_bp_all_threads();
         return;
+    }
+
+    // A counter found by the city scanner is re-validated every ~5 s: after a
+    // profile switch its memory may be freed and reused for something else.
+    if (g_city_via_scan.load(std::memory_order_relaxed)) {
+        static int s_polls = 0;
+        if (++s_polls % 10 == 0) {
+            long long sc;
+            std::vector<uint64_t> toks;
+            {
+                std::lock_guard<std::mutex> lock(g_state_mutex);
+                sc   = g_items.save_city_count;
+                toks = g_items.save_city_tokens;
+            }
+            // Entries beyond the save's count may be cities not saved yet.
+            uint64_t chk = (sc > 0 && (uint64_t)sc < count) ? (uint64_t)sc : count;
+            if (!toks.empty() && !city_struct_ok(cp + CITY_CNT_OFFSET, chk, toks)) {
+                log("Scanned city counter no longer looks like the visited-city list — "
+                    "rescanning", SCS_LOG_TYPE_warning);
+                g_city_ptr.store(0, std::memory_order_relaxed);
+                g_prev_city_count = UINT64_MAX;
+                reset_city_scan();
+                return;
+            }
+        }
     }
 
     if (g_prev_city_count == UINT64_MAX) {
@@ -1490,6 +2382,17 @@ static void read_items_file() {
         g_items.seed                = j.value("seed", std::string(""));
         g_items.save_money          = (long long)j.value("save_money", (long long)-1);
         g_items.save_xp             = j.value("save_xp", -1);
+        // Rebuilt on every read: a different profile can have the same count.
+        g_items.save_city_count = (long long)j.value("save_city_count", (long long)-1);
+        g_items.save_city_tokens.clear();
+        if (j.contains("save_city_tokens") && j["save_city_tokens"].is_array()) {
+            for (const auto& tk : j["save_city_tokens"]) {
+                uint64_t v;
+                if (tk.is_string() && addrlearn::encode_scs_token(tk.get<std::string>(), &v))
+                    g_items.save_city_tokens.push_back(v);
+            }
+            std::sort(g_items.save_city_tokens.begin(), g_items.save_city_tokens.end());
+        }
         g_items.last_read_time      = now_seconds();
     } catch (const std::exception& e) {
         log(std::string("Failed to read items.json: ") + e.what(), SCS_LOG_TYPE_warning);
@@ -1568,6 +2471,13 @@ static void flush_events_file() {
         (g_money_via_scan.load(std::memory_order_relaxed) ? "scan" : "breakpoint");
     j["xp_ptr_source"]      = (xp == 0) ? "" :
         (g_xp_via_scan.load(std::memory_order_relaxed) ? "scan" : "breakpoint");
+    j["city_ptr_source"]    = (g_city_ptr.load(std::memory_order_relaxed) == 0) ? "" :
+        (g_city_via_scan.load(std::memory_order_relaxed) ? "scan" : "breakpoint");
+    // Where each instruction address came from this launch (builtin / override /
+    // learned / aob / signature; "" = not found) and the game build fingerprint.
+    j["addr_source"] = {{"money", g_addr_source[T_MONEY]}, {"xp", g_addr_source[T_XP]},
+                        {"city", g_addr_source[T_CITY]}};
+    j["build_fingerprint"] = g_build_fp;
     j["applied_money_total"] = g_applied_money;
     j["applied_xp_total"]   = g_applied_xp;
 
@@ -1950,6 +2860,7 @@ SCSAPI_VOID telemetry_frame_start(const scs_event_t event,
         // Self-find money/XP addresses when the hard-coded ones broke (game
         // update).  No-op once found or when the breakpoint path is working.
         maybe_start_value_scan();
+        learn_tick();
     }
 
     if (t - g_last_flush_time >= FLUSH_INTERVAL_SECONDS) {
@@ -1988,8 +2899,14 @@ SCSAPI_RESULT scs_telemetry_init(const scs_u32_t version,
     // Read active profile ID from config.cfg so the client can lock save discovery.
     refresh_active_profile_id();
 
-    // Resolve instruction addresses from module base + RVA (with AOB fallback for XP).
-    resolve_addresses();
+    // Resolve instruction addresses (override / learned / built-in / AOB /
+    // signature).  Never let a failure here take the game down.
+    try {
+        resolve_addresses();
+    } catch (const std::exception& e) {
+        log(std::string("Address resolution failed: ") + e.what() +
+            " — continuing with the value scanners only", SCS_LOG_TYPE_warning);
+    }
 
     // Register VEH before setting breakpoints.
     g_veh_handle = AddVectoredExceptionHandler(1, ats_veh);
@@ -2065,7 +2982,8 @@ SCSAPI_VOID scs_telemetry_shutdown() {
 
 // ── DLL entry point ────────────────────────────────────────────────────────────
 BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserved) {
-    if (ul_reason_for_call == DLL_THREAD_ATTACH && g_veh_handle && !all_ptrs_captured()) {
+    if (ul_reason_for_call == DLL_THREAD_ATTACH && g_veh_handle &&
+        (!all_ptrs_captured() || g_watch_addr.load(std::memory_order_relaxed))) {
         // New thread created after init — give it the breakpoints too.
         set_bp_on_thread(GetCurrentThread());
     }

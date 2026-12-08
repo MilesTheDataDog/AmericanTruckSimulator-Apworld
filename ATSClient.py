@@ -1503,7 +1503,12 @@ class ATSCommandProcessor(ClientCommandProcessor):
                     + (f" (via {ctx._money_ptr_source})" if ctx._money_ptr_source else ""))
         logger.info(f"[ATS] XP ptr ready:        {ctx._ptr_xp_ready}"
                     + (f" (via {ctx._xp_ptr_source})" if ctx._xp_ptr_source else ""))
-        logger.info(f"[ATS] City ptr ready:      {ctx._ptr_city_ready}")
+        logger.info(f"[ATS] City ptr ready:      {ctx._ptr_city_ready}"
+                    + (f" (via {ctx._city_ptr_source})" if ctx._city_ptr_source else ""))
+        if ctx._addr_source or ctx._build_fingerprint:
+            srcs = ", ".join(f"{k}={v or 'not found'}" for k, v in ctx._addr_source.items())
+            logger.info(f"[ATS] Game build:          {ctx._build_fingerprint or '?'}"
+                        + (f"  (addresses: {srcs})" if srcs else ""))
         logger.info(f"[ATS] Save money/XP (scan seed): ${ctx._save_money_value:,} / {ctx._save_xp_value:,}")
         logger.info(f"[ATS] Current level:       {ctx.current_level}")
         logger.info(f"[ATS] Current money:       ${ctx.current_money:,}")
@@ -1716,6 +1721,11 @@ class ATSContext(CommonContext):
         # How the DLL obtained each pointer: "", "breakpoint", or "scan".
         self._money_ptr_source: str = ""
         self._xp_ptr_source: str = ""
+        self._city_ptr_source: str = ""
+        # Where the DLL found each instruction address this launch (builtin /
+        # override / learned / aob / signature) and the game build fingerprint.
+        self._addr_source: Dict[str, str] = {}
+        self._build_fingerprint: str = ""
 
         # Exact money/XP last parsed from the save file. Sent to the DLL as
         # ground truth for its automatic value scanner, which self-finds the
@@ -1723,6 +1733,9 @@ class ATSContext(CommonContext):
         # update. -1 = not yet known.
         self._save_money_value: int = -1
         self._save_xp_value: int = -1
+        # Visited-city tokens last parsed from the save, sent to the DLL so it
+        # can find the live visited-city counter after a game update.
+        self._save_city_tokens: List[str] = []
 
         # Last level value for which we logged a win-condition progress line
         self._last_logged_level: int = 0
@@ -2242,6 +2255,8 @@ class ATSContext(CommonContext):
             # Ground truth for the DLL's automatic address scanner.
             "save_money": self._save_money_value,
             "save_xp": self._save_xp_value,
+            "save_city_count": len(self._save_city_tokens) if self._save_city_tokens else -1,
+            "save_city_tokens": self._save_city_tokens,
             "item_notifications": self._notifications,
         }
         _write_json(ITEMS_FILE, payload)
@@ -2368,6 +2383,9 @@ class ATSContext(CommonContext):
         self._ptr_city_ready  = data.get("ptr_city_ready", False)
         self._money_ptr_source = data.get("money_ptr_source", "")
         self._xp_ptr_source    = data.get("xp_ptr_source", "")
+        self._city_ptr_source  = data.get("city_ptr_source", "")
+        self._addr_source      = data.get("addr_source", {}) or {}
+        self._build_fingerprint = data.get("build_fingerprint", "")
 
         # Track how much the DLL has injected via memory (for save-fallback accounting).
         self._dll_applied_money = data.get("applied_money_total", 0)
@@ -2964,9 +2982,13 @@ class ATSContext(CommonContext):
         # scanner sees each real value change (its confirmation signal).
         _save_money = int(save["money"])
         _save_xp    = int(save["experience_points"])
-        if (_save_money != self._save_money_value or _save_xp != self._save_xp_value):
+        # Visited cities feed the DLL's city-counter scanner (count + tokens).
+        _save_cities = sorted(save["visited_cities"])
+        if (_save_money != self._save_money_value or _save_xp != self._save_xp_value
+                or _save_cities != self._save_city_tokens):
             self._save_money_value = _save_money
             self._save_xp_value    = _save_xp
+            self._save_city_tokens = _save_cities
             self._write_items_file()
 
         # Update level/money from save as fallback when DLL pointers not yet captured.

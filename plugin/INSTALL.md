@@ -117,8 +117,9 @@ The plugin creates and uses these files in:
 | File | Written by | Read by | Purpose |
 |------|-----------|---------|---------|
 | `events.json` | Plugin (C++) | Client (Python) | Game events: deliveries, city visits, level-ups, engine wear |
-| `items.json` | Client (Python) | Plugin (C++) | Grant totals, save money/XP (scan seed), win condition |
+| `items.json` | Client (Python) | Plugin (C++) | Grant totals, save money/XP/visited cities (scanner ground truth), win condition |
 | `slot_data.json` | Client (Python) | Plugin (C++) | Player options from Archipelago server |
+| `learned_addresses.json` | Plugin (C++) | Plugin (C++), `tools/ats_address_finder.py` | Per-game-build instruction addresses + code signatures (see "After a game update") |
 
 ---
 
@@ -140,41 +141,56 @@ The plugin creates and uses these files in:
   `Unlock <State>` item. No in-game enforcement or coordinate calibration is
   involved, so nothing here can break on a game update.
 
-**Money/XP/city addresses failed to verify after a game update:**
-- `game.log.txt` will show `ADDR money FAIL@ ...` (or xp/city) with the bytes
-  found at the old address. This means the game update moved the instructions.
-- **This recovers itself — no action needed.** When the hard-coded addresses
-  break, the plugin runs an automatic value scanner: the client sends your
-  exact money/XP (read from your save), the plugin scans game memory for those
-  values, and confirms the live address the first time your money changes
-  (a delivery, fuel stop, etc.). Live grants resume automatically, on any game
-  version. The log shows `Money address FOUND via value scan @ ...` and
-  `/status` reports `Money ptr ready: True (via scan)`.
-  - Until the scanner locks on (usually your first delivery after launch),
-    grants are delivered by patching your save while the game is closed, so
-    nothing is ever lost.
-  - The scanner needs a non-trivial balance to work (money > $1,000); a
-    brand-new profile with almost no cash locks on once you earn some.
-  - XP also has a byte-pattern search. Since v2.24.0 it is used only when the
-    pattern matches exactly once and the value being written looks like XP;
-    otherwise the log says `AOB ambiguous` / `implausible value` and the value
-    scanner handles XP instead.
-  - The visited-city counter has **no** scanner. If `ADDR city FAIL@` appears,
-    city checks still fire from delivery hints, truck position and save-file
-    polling (on save/sleep), just not the instant you pass through a city.
-    Restore instant detection with `city_rva` below.
-- **Optional manual override** (skips the scan, instant from the first launch):
-  find the new instruction addresses (Cheat Engine: "money increase" /
-  "XP write" / "visited-city count write") and create
-  `Documents\American Truck Simulator\archipelago\addresses.json`:
+**After a game update (`ADDR money FAIL@ ...`, or xp/city, in `game.log.txt`):**
 
-  ```json
-  {
-    "money_rva": "0x76DA69",
-    "xp_rva":    "0x41FE66",
-    "city_rva":  "0x41A9DF"
-  }
-  ```
+Every ATS update moves the three game instructions the plugin hooks (money
+write, XP write, visited-city counter write). **This recovers itself; no Cheat
+Engine needed.** Since v2.25.0 the plugin tries, in order:
 
-  Values are RVAs (absolute address minus the `amtrucks.exe base=` value the
-  plugin logs at startup), as hex strings. No DLL rebuild needed — restart ATS.
+1. **`addresses.json`**: a manual override, if you created one (below).
+2. **What it learned for this exact game build** last time
+   (`learned_addresses.json`, keyed by a build fingerprint the log prints as
+   `Game build fingerprint: ...`).
+3. **The built-in address** (only valid for the build it was written for).
+4. **Signature prediction**: it searches the new `amtrucks.exe` for the code
+   around each instruction as it looked in an earlier build. Addresses move by
+   unpredictable amounts between builds, but the surrounding code is usually
+   80-95% identical. A match is used only when it is strong and clearly
+   better than any alternative. Log: `signature lookup: ... -> <address>`.
+5. **Scan and learn**: the value scanners find the live values (money/XP from
+   your save; the visited-city counter from your save's city list). Then a
+   hardware write-watchpoint catches the instruction that writes them, which is
+   what Cheat Engine's "find out what writes to this address" does. Log:
+   `LEARNED money write instruction: RVA ...`. From the next launch on, that
+   build breaks on the instruction directly.
+
+Notes:
+- Until an address is found (usually your first delivery, fuel stop or new
+  city after launching on a new build), grants are delivered by patching your
+  save while the game is closed, so nothing is lost.
+- The money/XP scanners need a non-trivial balance (money > $1,000). The city
+  scanner needs at least two visited cities in your save.
+- `/status` in the client shows the build fingerprint and where each address
+  came from (`builtin`, `learned`, `signature`, `override`, `aob`).
+- **Share `learned_addresses.json`.** It holds no personal data, only game
+  addresses and code bytes per build. Dropping another player's copy into
+  your `archipelago` folder gives you their learned addresses and signatures.
+- For maintainers: `python tools/ats_address_finder.py history learned_addresses.json`
+  shows how each instruction moved across recorded builds.
+  `python tools/ats_address_finder.py find amtrucks.exe learned_addresses.json --write addresses.json`
+  predicts addresses for an exe offline, with the same matcher as the DLL.
+
+**Optional manual override** (`Documents\American Truck Simulator\archipelago\addresses.json`):
+
+```json
+{
+  "money_rva": "0x76DA69",
+  "xp_rva":    "0x41FE66",
+  "city_rva":  "0x41A9DF"
+}
+```
+
+Values are RVAs (absolute address minus the `amtrucks.exe base=` value the
+plugin logs at startup), as hex strings. Each must point at a memory-store
+instruction of the right size (8 bytes for money/city, 4 for XP) or it is
+ignored. No DLL rebuild needed; restart ATS.
