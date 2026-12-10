@@ -425,6 +425,27 @@ def _profile_id_from_config(docs: Path) -> "Optional[str]":
     return None
 
 
+def _newest_sibling_save(current: Path) -> Optional[Path]:
+    """Newest readable-looking game.sii among the save folders next to `current`
+    (same profile; quicksave excluded as in _find_ats_save_file).  Returns
+    `current` when nothing newer exists, None if the folder can't be listed."""
+    try:
+        best, best_mtime = current, current.stat().st_mtime
+        for slot in current.parent.parent.iterdir():
+            if not slot.is_dir() or slot.name == "quicksave":
+                continue
+            game_sii = slot / "game.sii"
+            try:
+                m = game_sii.stat().st_mtime
+            except OSError:
+                continue
+            if m > best_mtime + 1.0:      # 1 s margin: same save written twice
+                best, best_mtime = game_sii, m
+        return best
+    except OSError:
+        return None
+
+
 def _find_ats_save_file(forced_profile_id: Optional[str] = None,
                         slot_name_hint: Optional[str] = None) -> Optional[Path]:
     """Return the most-recently-modified READABLE game.sii for the active profile.
@@ -2948,6 +2969,17 @@ class ATSContext(CommonContext):
                         )
                 return
             self._cached_save_path = save_path
+
+        # ATS writes several save folders in the same profile (periodic
+        # autosave, job autosaves, numbered slots).  Follow whichever is newest,
+        # but only within this profile, so a pinned profile never flips to
+        # another one.  Without this, a save to a different folder was never
+        # seen: no city checks, and no money/XP updates for the DLL's scanner.
+        newer = _newest_sibling_save(self._cached_save_path)
+        if newer is not None and newer != self._cached_save_path:
+            logger.info(f"[ATS] Newer save in this profile: {newer} — switching to it")
+            self._cached_save_path = newer
+            self._save_last_mtime = 0.0   # force a read of the new file
 
         save_path = self._cached_save_path
 
